@@ -8,6 +8,11 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.0.9] - 2026-11-29
+
+- chore: bundle Paymos PHP SDK v1.13.1
+- chore: rebuild canonical CMS package
+
 ## [1.0.8] - 2026-11-29
 
 - fix(paymenter,woocommerce): require php-sdk ^1.12.0 for the refund candidate store

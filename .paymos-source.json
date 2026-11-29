@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/paymenter-paymos",
-  "source_commit": "1757e135b22da4eca47ffd51859e5bf0992c72a9",
-  "version": "1.0.8"
+  "source_commit": "e309217babc46eff44058b1e34de3be9aaf536e7",
+  "version": "1.0.9"
 }
