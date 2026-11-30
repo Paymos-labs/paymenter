@@ -73,32 +73,24 @@ final class Reconciler
 
         $this->credentialStore->setSetting(self::THROTTLE_KEY, (string) $now);
 
-        // More than one batch of open invoices: each run continues where the previous one stopped,
-        // and starts again from the newest once the end is reached.
+        // More than one batch of open invoices: advance the cursor incrementally as rows complete
+        // so a mid-batch crash or timeout resumes without skipping unprocessed rows, and clear it
+        // only after a partial/final batch finishes cleanly.
         $rows = $this->snapshots->findUnpaidRecent(self::BATCH_LIMIT, $now - self::LOOKBACK_SECONDS, $this->readCursor());
-        $last = $rows === [] ? null : $rows[count($rows) - 1];
-        if (count($rows) >= self::BATCH_LIMIT && $last !== null) {
-            $this->credentialStore->setSetting(self::CURSOR_KEY, (string) json_encode([
-                'created_at' => (int) ($last['created_at'] ?? 0),
-                'external_order_id' => (string) ($last['external_order_id'] ?? ''),
-            ]));
-        } else {
-            $this->credentialStore->deleteSetting(self::CURSOR_KEY);
-        }
         $appliedCount = 0;
 
         foreach ($rows as $row) {
-            if (CheckoutService::isPendingIntent($row)) {
-                continue;
-            }
-
-            $environment = strtolower(trim((string) ($row['environment'] ?? '')));
-            $invoiceId = trim((string) ($row['paymos_invoice_id'] ?? ''));
-            if ($environment === '' || $invoiceId === '' || !$this->config->hasEnvironment($environment)) {
-                continue;
-            }
-
             try {
+                if (CheckoutService::isPendingIntent($row)) {
+                    continue;
+                }
+
+                $environment = strtolower(trim((string) ($row['environment'] ?? '')));
+                $invoiceId = trim((string) ($row['paymos_invoice_id'] ?? ''));
+                if ($environment === '' || $invoiceId === '' || !$this->config->hasEnvironment($environment)) {
+                    continue;
+                }
+
                 $reconciler = new InvoiceReconciler($this->client($environment));
                 $results = $reconciler->reconcile([$invoiceId]);
                 if (!isset($results[0])) {
@@ -143,10 +135,21 @@ final class Reconciler
                 }
             } catch (\Throwable $e) {
                 $this->log('error', 'Paymos reconciler row error: ' . $e->getMessage(), [
-                    'paymos_invoice_id' => $invoiceId,
+                    'paymos_invoice_id' => trim((string) ($row['paymos_invoice_id'] ?? '')),
                     'external_order_id' => (string) ($row['external_order_id'] ?? ''),
                 ]);
+            } finally {
+                if (count($rows) >= self::BATCH_LIMIT) {
+                    $this->credentialStore->setSetting(self::CURSOR_KEY, (string) json_encode([
+                        'created_at' => (int) ($row['created_at'] ?? 0),
+                        'external_order_id' => (string) ($row['external_order_id'] ?? ''),
+                    ]));
+                }
             }
+        }
+
+        if (count($rows) < self::BATCH_LIMIT) {
+            $this->credentialStore->deleteSetting(self::CURSOR_KEY);
         }
 
         return $appliedCount;

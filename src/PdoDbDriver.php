@@ -69,27 +69,47 @@ final class PdoDbDriver implements DbDriverInterface
         RefundIntentStore::EXTERNAL_TABLE => 'withdrawal_id',
     ];
 
-    /** @var array<string, int> Process-local fallback locks for drivers without native advisory locks (e.g. SQLite). */
-    private static array $localLocks = [];
-
     private \PDO $pdo;
     private string $driver;
-    private bool $schemaEnsured = false;
+    private string $tablePrefix;
+    private ?string $lockDir;
 
-    public function __construct(\PDO $pdo)
+    /** @var \Closure|null Resolves the live Laravel DB connection so long-running workers (schedule:work) survive reconnects. */
+    private ?\Closure $connectionResolver = null;
+
+    private bool $schemaEnsured = false;
+    private int $savepointDepth = 0;
+    private ?string $sqliteScopeKey = null;
+
+    /** @var array<string, array{fp: resource, path: string}> Cross-process flock() handles for SQLite / fallback drivers. */
+    private array $fileLocks = [];
+
+    public function __construct(\PDO $pdo, string $tablePrefix = '', ?string $lockDir = null)
     {
         $this->pdo = $pdo;
         $driverName = $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME);
         $this->driver = is_string($driverName) ? strtolower($driverName) : 'mysql';
+        $this->tablePrefix = self::sanitizeTablePrefix($tablePrefix);
+        $this->lockDir = ($lockDir !== null && trim($lockDir) !== '') ? trim($lockDir) : null;
     }
 
-    public static function fromLaravel(): self
+    public function __destruct()
     {
-        if (!class_exists(\Illuminate\Support\Facades\DB::class)) {
-            throw new \RuntimeException('Laravel DB facade is not available for Paymos database storage.');
+        foreach (array_keys($this->fileLocks) as $name) {
+            $this->releaseFileLock($name);
+        }
+    }
+
+    public static function fromLaravel(?callable $connectionResolver = null, ?string $lockDir = null): self
+    {
+        if ($connectionResolver === null) {
+            if (!class_exists(\Illuminate\Support\Facades\DB::class)) {
+                throw new \RuntimeException('Laravel DB facade is not available for Paymos database storage.');
+            }
+            $connectionResolver = static fn (): object => \Illuminate\Support\Facades\DB::connection();
         }
 
-        $connection = \Illuminate\Support\Facades\DB::connection();
+        $connection = $connectionResolver();
         if (!is_object($connection) || !method_exists($connection, 'getPdo')) {
             throw new \RuntimeException('Laravel DB connection does not expose getPdo().');
         }
@@ -99,11 +119,21 @@ final class PdoDbDriver implements DbDriverInterface
             throw new \RuntimeException('Laravel DB connection did not return a PDO instance.');
         }
 
-        return new self($pdo);
+        $prefix = method_exists($connection, 'getTablePrefix') ? (string) $connection->getTablePrefix() : '';
+        $driver = new self($pdo, $prefix, $lockDir);
+        $driver->connectionResolver = \Closure::fromCallable($connectionResolver);
+
+        return $driver;
+    }
+
+    public function tablePrefix(): string
+    {
+        return $this->tablePrefix;
     }
 
     public function ensureSchema(): void
     {
+        $this->syncConnection();
         if ($this->schemaEnsured) {
             return;
         }
@@ -116,26 +146,32 @@ final class PdoDbDriver implements DbDriverInterface
             return;
         }
 
-        if ($this->pdo->inTransaction()) {
+        if ($this->inTransaction()) {
             throw new \RuntimeException(
                 'Paymos database tables are not initialized and cannot be created inside an active database transaction.'
             );
         }
 
+        $eventsTable = $this->tableName(PdoEventStore::TABLE);
+        $snapshotsTable = $this->tableName(SnapshotStore::TABLE);
+        $settingsTable = $this->tableName(CredentialStore::TABLE);
+        $refundsTable = $this->tableName(RefundIntentStore::TABLE);
+        $externalTable = $this->tableName(RefundIntentStore::EXTERNAL_TABLE);
+
         if ($this->driver === 'mysql') {
             $this->execDdl(
-                'CREATE TABLE IF NOT EXISTS ' . PdoEventStore::TABLE . ' ('
+                'CREATE TABLE IF NOT EXISTS ' . $eventsTable . ' ('
                 . 'event_id VARCHAR(128) NOT NULL PRIMARY KEY, '
                 . 'owner_token VARCHAR(64) NOT NULL, '
                 . 'state VARCHAR(16) NOT NULL, '
                 . 'expires_at BIGINT UNSIGNED NOT NULL, '
                 . 'created_at BIGINT UNSIGNED NOT NULL, '
-                . 'INDEX idx_paymos_events_expires_at (expires_at)'
+                . 'INDEX ' . $this->indexName('idx_paymos_events_expires_at') . ' (expires_at)'
                 . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
             );
 
             $this->execDdl(
-                'CREATE TABLE IF NOT EXISTS ' . SnapshotStore::TABLE . ' ('
+                'CREATE TABLE IF NOT EXISTS ' . $snapshotsTable . ' ('
                 . 'external_order_id VARCHAR(128) NOT NULL PRIMARY KEY, '
                 . 'paymos_invoice_id VARCHAR(128) NOT NULL, '
                 . 'platform_ref VARCHAR(128) NOT NULL, '
@@ -154,15 +190,15 @@ final class PdoDbDriver implements DbDriverInterface
                 . 'paid_late_noted VARCHAR(128) NULL, '
                 . 'created_at BIGINT UNSIGNED NOT NULL, '
                 . 'updated_at BIGINT UNSIGNED NOT NULL, '
-                . 'INDEX idx_paymos_snapshots_invoice_id (paymos_invoice_id), '
-                . 'INDEX idx_paymos_snapshots_platform_ref (platform_ref), '
-                . 'INDEX idx_paymos_snapshots_transaction_id (transaction_id), '
-                . 'INDEX idx_paymos_snapshots_created_at (created_at)'
+                . 'INDEX ' . $this->indexName('idx_paymos_snapshots_invoice_id') . ' (paymos_invoice_id), '
+                . 'INDEX ' . $this->indexName('idx_paymos_snapshots_platform_ref') . ' (platform_ref), '
+                . 'INDEX ' . $this->indexName('idx_paymos_snapshots_transaction_id') . ' (transaction_id), '
+                . 'INDEX ' . $this->indexName('idx_paymos_snapshots_created_at') . ' (created_at)'
                 . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
             );
 
             $this->execDdl(
-                'CREATE TABLE IF NOT EXISTS ' . CredentialStore::TABLE . ' ('
+                'CREATE TABLE IF NOT EXISTS ' . $settingsTable . ' ('
                 . 'setting_key VARCHAR(128) NOT NULL PRIMARY KEY, '
                 . 'setting_value LONGTEXT NOT NULL, '
                 . 'updated_at BIGINT UNSIGNED NOT NULL'
@@ -170,7 +206,7 @@ final class PdoDbDriver implements DbDriverInterface
             );
 
             $this->execDdl(
-                'CREATE TABLE IF NOT EXISTS ' . RefundIntentStore::TABLE . ' ('
+                'CREATE TABLE IF NOT EXISTS ' . $refundsTable . ' ('
                 . 'operation_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY, '
                 . 'installation_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, '
                 . 'request_token VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, '
@@ -181,26 +217,26 @@ final class PdoDbDriver implements DbDriverInterface
                 . 'version BIGINT UNSIGNED NOT NULL, '
                 . 'created_at BIGINT UNSIGNED NOT NULL, '
                 . 'next_check BIGINT UNSIGNED NOT NULL, '
-                . 'UNIQUE KEY uq_paymos_refund_request_token (installation_id, request_token), '
-                . 'UNIQUE KEY uq_paymos_refund_external_order_id (external_order_id), '
-                . 'UNIQUE KEY uq_paymos_refund_withdrawal_id (withdrawal_id), '
-                . 'INDEX idx_paymos_refund_payment_key (native_payment_key), '
-                . 'INDEX idx_paymos_refund_due (next_check, operation_id)'
+                . 'UNIQUE KEY ' . $this->indexName('uq_paymos_refund_request_token') . ' (installation_id, request_token), '
+                . 'UNIQUE KEY ' . $this->indexName('uq_paymos_refund_external_order_id') . ' (external_order_id), '
+                . 'UNIQUE KEY ' . $this->indexName('uq_paymos_refund_withdrawal_id') . ' (withdrawal_id), '
+                . 'INDEX ' . $this->indexName('idx_paymos_refund_payment_key') . ' (native_payment_key), '
+                . 'INDEX ' . $this->indexName('idx_paymos_refund_due') . ' (next_check, operation_id)'
                 . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
             );
 
             $this->execDdl(
-                'CREATE TABLE IF NOT EXISTS ' . RefundIntentStore::EXTERNAL_TABLE . ' ('
+                'CREATE TABLE IF NOT EXISTS ' . $externalTable . ' ('
                 . 'withdrawal_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY, '
                 . 'native_payment_key VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, '
                 . 'payload LONGTEXT NOT NULL, '
                 . 'updated_at BIGINT UNSIGNED NOT NULL, '
-                . 'INDEX idx_paymos_refund_ext_payment_key (native_payment_key)'
+                . 'INDEX ' . $this->indexName('idx_paymos_refund_ext_payment_key') . ' (native_payment_key)'
                 . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
             );
         } else {
             $this->execDdl(
-                'CREATE TABLE IF NOT EXISTS ' . PdoEventStore::TABLE . ' ('
+                'CREATE TABLE IF NOT EXISTS ' . $eventsTable . ' ('
                 . 'event_id VARCHAR(128) NOT NULL PRIMARY KEY, '
                 . 'owner_token VARCHAR(64) NOT NULL, '
                 . 'state VARCHAR(16) NOT NULL, '
@@ -209,11 +245,12 @@ final class PdoDbDriver implements DbDriverInterface
                 . ')'
             );
             $this->execDdl(
-                'CREATE INDEX IF NOT EXISTS idx_paymos_events_expires_at ON ' . PdoEventStore::TABLE . ' (expires_at)'
+                'CREATE INDEX IF NOT EXISTS ' . $this->indexName('idx_paymos_events_expires_at')
+                . ' ON ' . $eventsTable . ' (expires_at)'
             );
 
             $this->execDdl(
-                'CREATE TABLE IF NOT EXISTS ' . SnapshotStore::TABLE . ' ('
+                'CREATE TABLE IF NOT EXISTS ' . $snapshotsTable . ' ('
                 . 'external_order_id VARCHAR(128) NOT NULL PRIMARY KEY, '
                 . 'paymos_invoice_id VARCHAR(128) NOT NULL, '
                 . 'platform_ref VARCHAR(128) NOT NULL, '
@@ -235,20 +272,24 @@ final class PdoDbDriver implements DbDriverInterface
                 . ')'
             );
             $this->execDdl(
-                'CREATE INDEX IF NOT EXISTS idx_paymos_snapshots_invoice_id ON ' . SnapshotStore::TABLE . ' (paymos_invoice_id)'
+                'CREATE INDEX IF NOT EXISTS ' . $this->indexName('idx_paymos_snapshots_invoice_id')
+                . ' ON ' . $snapshotsTable . ' (paymos_invoice_id)'
             );
             $this->execDdl(
-                'CREATE INDEX IF NOT EXISTS idx_paymos_snapshots_platform_ref ON ' . SnapshotStore::TABLE . ' (platform_ref)'
+                'CREATE INDEX IF NOT EXISTS ' . $this->indexName('idx_paymos_snapshots_platform_ref')
+                . ' ON ' . $snapshotsTable . ' (platform_ref)'
             );
             $this->execDdl(
-                'CREATE INDEX IF NOT EXISTS idx_paymos_snapshots_transaction_id ON ' . SnapshotStore::TABLE . ' (transaction_id)'
+                'CREATE INDEX IF NOT EXISTS ' . $this->indexName('idx_paymos_snapshots_transaction_id')
+                . ' ON ' . $snapshotsTable . ' (transaction_id)'
             );
             $this->execDdl(
-                'CREATE INDEX IF NOT EXISTS idx_paymos_snapshots_created_at ON ' . SnapshotStore::TABLE . ' (created_at)'
+                'CREATE INDEX IF NOT EXISTS ' . $this->indexName('idx_paymos_snapshots_created_at')
+                . ' ON ' . $snapshotsTable . ' (created_at)'
             );
 
             $this->execDdl(
-                'CREATE TABLE IF NOT EXISTS ' . CredentialStore::TABLE . ' ('
+                'CREATE TABLE IF NOT EXISTS ' . $settingsTable . ' ('
                 . 'setting_key VARCHAR(128) NOT NULL PRIMARY KEY, '
                 . 'setting_value TEXT NOT NULL, '
                 . 'updated_at BIGINT NOT NULL'
@@ -256,7 +297,7 @@ final class PdoDbDriver implements DbDriverInterface
             );
 
             $this->execDdl(
-                'CREATE TABLE IF NOT EXISTS ' . RefundIntentStore::TABLE . ' ('
+                'CREATE TABLE IF NOT EXISTS ' . $refundsTable . ' ('
                 . 'operation_id VARCHAR(36) NOT NULL PRIMARY KEY, '
                 . 'installation_id VARCHAR(36) NOT NULL, '
                 . 'request_token VARCHAR(64) NOT NULL, '
@@ -271,14 +312,16 @@ final class PdoDbDriver implements DbDriverInterface
                 . ')'
             );
             $this->execDdl(
-                'CREATE INDEX IF NOT EXISTS idx_paymos_refund_payment_key ON ' . RefundIntentStore::TABLE . ' (native_payment_key)'
+                'CREATE INDEX IF NOT EXISTS ' . $this->indexName('idx_paymos_refund_payment_key')
+                . ' ON ' . $refundsTable . ' (native_payment_key)'
             );
             $this->execDdl(
-                'CREATE INDEX IF NOT EXISTS idx_paymos_refund_due ON ' . RefundIntentStore::TABLE . ' (next_check, operation_id)'
+                'CREATE INDEX IF NOT EXISTS ' . $this->indexName('idx_paymos_refund_due')
+                . ' ON ' . $refundsTable . ' (next_check, operation_id)'
             );
 
             $this->execDdl(
-                'CREATE TABLE IF NOT EXISTS ' . RefundIntentStore::EXTERNAL_TABLE . ' ('
+                'CREATE TABLE IF NOT EXISTS ' . $externalTable . ' ('
                 . 'withdrawal_id VARCHAR(128) NOT NULL PRIMARY KEY, '
                 . 'native_payment_key VARCHAR(64) NOT NULL, '
                 . 'payload TEXT NOT NULL, '
@@ -286,7 +329,8 @@ final class PdoDbDriver implements DbDriverInterface
                 . ')'
             );
             $this->execDdl(
-                'CREATE INDEX IF NOT EXISTS idx_paymos_refund_ext_payment_key ON ' . RefundIntentStore::EXTERNAL_TABLE . ' (native_payment_key)'
+                'CREATE INDEX IF NOT EXISTS ' . $this->indexName('idx_paymos_refund_ext_payment_key')
+                . ' ON ' . $externalTable . ' (native_payment_key)'
             );
         }
 
@@ -295,7 +339,8 @@ final class PdoDbDriver implements DbDriverInterface
 
     public function insertUnique(string $table, array $row, string $primaryKey): bool
     {
-        $this->assertTable($table);
+        $this->syncConnection();
+        $physicalTable = $this->tableName($table);
         $this->assertColumn($table, $primaryKey);
         if ($row === []) {
             throw new \InvalidArgumentException('Insert row must not be empty.');
@@ -312,14 +357,14 @@ final class PdoDbDriver implements DbDriverInterface
         if ($this->driver === 'mysql') {
             $sql = sprintf(
                 'INSERT IGNORE INTO %s (%s) VALUES (%s)',
-                $table,
+                $physicalTable,
                 implode(', ', $columns),
                 $placeholders
             );
         } else {
             $sql = sprintf(
                 'INSERT INTO %s (%s) VALUES (%s) ON CONFLICT DO NOTHING',
-                $table,
+                $physicalTable,
                 implode(', ', $columns),
                 $placeholders
             );
@@ -335,7 +380,8 @@ final class PdoDbDriver implements DbDriverInterface
 
     public function upsert(string $table, array $row, string $primaryKey): void
     {
-        $this->assertTable($table);
+        $this->syncConnection();
+        $physicalTable = $this->tableName($table);
         $this->assertColumn($table, $primaryKey);
         if ($row === []) {
             throw new \InvalidArgumentException('Upsert row must not be empty.');
@@ -351,6 +397,12 @@ final class PdoDbDriver implements DbDriverInterface
             static fn (string $col): bool => $col !== $primaryKey
         ));
 
+        // Guard single-column (PK-only) rows so we never emit invalid "ON DUPLICATE KEY UPDATE " SQL.
+        if ($updateColumns === []) {
+            $this->insertUnique($table, $row, $primaryKey);
+            return;
+        }
+
         $placeholders = implode(', ', array_fill(0, count($columns), '?'));
 
         if ($this->driver === 'mysql') {
@@ -360,7 +412,7 @@ final class PdoDbDriver implements DbDriverInterface
             );
             $sql = sprintf(
                 'INSERT INTO %s (%s) VALUES (%s) ON DUPLICATE KEY UPDATE %s',
-                $table,
+                $physicalTable,
                 implode(', ', $columns),
                 $placeholders,
                 implode(', ', $assignments)
@@ -372,7 +424,7 @@ final class PdoDbDriver implements DbDriverInterface
             );
             $sql = sprintf(
                 'INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) DO UPDATE SET %s',
-                $table,
+                $physicalTable,
                 implode(', ', $columns),
                 $placeholders,
                 $primaryKey,
@@ -400,11 +452,23 @@ final class PdoDbDriver implements DbDriverInterface
         ?int $limit = null,
         array $gteWhere = [],
         array $lteWhere = [],
-        array $gtWhere = []
+        array $gtWhere = [],
+        array $notInWhere = [],
+        ?array $keysetDesc = null
     ): array {
-        $this->assertTable($table);
-        [$whereSql, $params] = $this->buildWhere($table, $where, [], $lteWhere, $gteWhere, $gtWhere);
-        $sql = 'SELECT * FROM ' . $table;
+        $this->syncConnection();
+        $physicalTable = $this->tableName($table);
+        [$whereSql, $params] = $this->buildWhere(
+            $table,
+            $where,
+            [],
+            $lteWhere,
+            $gteWhere,
+            $gtWhere,
+            $notInWhere,
+            $keysetDesc
+        );
+        $sql = 'SELECT * FROM ' . $physicalTable;
         if ($whereSql !== '') {
             $sql .= ' WHERE ' . $whereSql;
         }
@@ -430,7 +494,8 @@ final class PdoDbDriver implements DbDriverInterface
 
     public function updateWhere(string $table, array $values, array $where, array $lteWhere = []): int
     {
-        $this->assertTable($table);
+        $this->syncConnection();
+        $physicalTable = $this->tableName($table);
         if ($values === []) {
             throw new \InvalidArgumentException('Update values must not be empty.');
         }
@@ -444,7 +509,7 @@ final class PdoDbDriver implements DbDriverInterface
         }
 
         [$whereSql, $whereParams] = $this->buildWhere($table, $where, [], $lteWhere, [], []);
-        $sql = 'UPDATE ' . $table . ' SET ' . implode(', ', $setClauses);
+        $sql = 'UPDATE ' . $physicalTable . ' SET ' . implode(', ', $setClauses);
         if ($whereSql !== '') {
             $sql .= ' WHERE ' . $whereSql;
         }
@@ -464,7 +529,8 @@ final class PdoDbDriver implements DbDriverInterface
         ?int $limit = null,
         array $lteWhere = []
     ): int {
-        $this->assertTable($table);
+        $this->syncConnection();
+        $physicalTable = $this->tableName($table);
         [$whereSql, $params] = $this->buildWhere($table, $where, $ltWhere, $lteWhere, [], []);
 
         if ($limit !== null) {
@@ -472,22 +538,22 @@ final class PdoDbDriver implements DbDriverInterface
                 return 0;
             }
             if ($this->driver === 'mysql') {
-                $sql = 'DELETE FROM ' . $table;
+                $sql = 'DELETE FROM ' . $physicalTable;
                 if ($whereSql !== '') {
                     $sql .= ' WHERE ' . $whereSql;
                 }
                 $sql .= ' LIMIT ' . $limit;
             } else {
                 $pk = self::PRIMARY_KEYS[$table];
-                $subquery = 'SELECT ' . $pk . ' FROM ' . $table;
+                $subquery = 'SELECT ' . $pk . ' FROM ' . $physicalTable;
                 if ($whereSql !== '') {
                     $subquery .= ' WHERE ' . $whereSql;
                 }
                 $subquery .= ' LIMIT ' . $limit;
-                $sql = 'DELETE FROM ' . $table . ' WHERE ' . $pk . ' IN (' . $subquery . ')';
+                $sql = 'DELETE FROM ' . $physicalTable . ' WHERE ' . $pk . ' IN (' . $subquery . ')';
             }
         } else {
-            $sql = 'DELETE FROM ' . $table;
+            $sql = 'DELETE FROM ' . $physicalTable;
             if ($whereSql !== '') {
                 $sql .= ' WHERE ' . $whereSql;
             }
@@ -503,9 +569,11 @@ final class PdoDbDriver implements DbDriverInterface
 
     public function acquireNamedLock(string $name, int $timeoutSeconds = 10): bool
     {
+        $this->syncConnection();
         if ($this->driver === 'mysql') {
+            $mysqlName = self::mysqlLockName($name);
             $stmt = $this->prepare('SELECT GET_LOCK(?, ?)');
-            if ($stmt->execute([$name, max(0, $timeoutSeconds)]) === false) {
+            if ($stmt->execute([$mysqlName, max(0, $timeoutSeconds)]) === false) {
                 return false;
             }
 
@@ -527,20 +595,16 @@ final class PdoDbDriver implements DbDriverInterface
             } while (true);
         }
 
-        $owner = spl_object_id($this->pdo);
-        if (isset(self::$localLocks[$name]) && self::$localLocks[$name] !== $owner) {
-            return false;
-        }
-        self::$localLocks[$name] = $owner;
-
-        return true;
+        return $this->acquireFileLock($name, $timeoutSeconds);
     }
 
     public function ownsNamedLock(string $name): bool
     {
+        $this->syncConnection();
         if ($this->driver === 'mysql') {
+            $mysqlName = self::mysqlLockName($name);
             $stmt = $this->prepare('SELECT IS_USED_LOCK(?) = CONNECTION_ID()');
-            if ($stmt->execute([$name]) === false) {
+            if ($stmt->execute([$mysqlName]) === false) {
                 return false;
             }
 
@@ -551,7 +615,9 @@ final class PdoDbDriver implements DbDriverInterface
             [$k1, $k2] = self::pgAdvisoryKeys($name);
             $stmt = $this->prepare(
                 "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
-                . 'AND pid = pg_backend_pid() AND classid = ? AND objid = ? AND granted)'
+                . 'AND pid = pg_backend_pid() '
+                . 'AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) '
+                . 'AND classid = ? AND objid = ? AND objsubid = 2 AND granted)'
             );
             if ($stmt->execute([$k1, $k2]) === false) {
                 return false;
@@ -560,14 +626,16 @@ final class PdoDbDriver implements DbDriverInterface
             return (bool) $stmt->fetchColumn();
         }
 
-        return isset(self::$localLocks[$name]) && self::$localLocks[$name] === spl_object_id($this->pdo);
+        return isset($this->fileLocks[$name]['fp']) && is_resource($this->fileLocks[$name]['fp']);
     }
 
     public function releaseNamedLock(string $name): void
     {
+        $this->syncConnection();
         if ($this->driver === 'mysql') {
+            $mysqlName = self::mysqlLockName($name);
             $stmt = $this->prepare('SELECT RELEASE_LOCK(?)');
-            $stmt->execute([$name]);
+            $stmt->execute([$mysqlName]);
             return;
         }
 
@@ -578,18 +646,36 @@ final class PdoDbDriver implements DbDriverInterface
             return;
         }
 
-        if (isset(self::$localLocks[$name]) && self::$localLocks[$name] === spl_object_id($this->pdo)) {
-            unset(self::$localLocks[$name]);
-        }
+        $this->releaseFileLock($name);
     }
 
     public function inTransaction(): bool
     {
+        $conn = $this->syncConnection();
+        if ($conn !== null && method_exists($conn, 'transactionLevel') && (int) $conn->transactionLevel() > 0) {
+            return true;
+        }
+
         return $this->pdo->inTransaction();
     }
 
     public function beginTransaction(): void
     {
+        $conn = $this->syncConnection();
+        if ($conn !== null && $this->supportsLaravelTransactions($conn)) {
+            $conn->beginTransaction();
+            return;
+        }
+
+        if ($this->pdo->inTransaction()) {
+            $sp = 'paymos_sp_' . (++$this->savepointDepth);
+            if ($this->pdo->exec('SAVEPOINT ' . $sp) === false) {
+                $this->savepointDepth--;
+                throw new \RuntimeException('Failed to create Paymos database savepoint.');
+            }
+            return;
+        }
+
         if (!$this->pdo->beginTransaction()) {
             throw new \RuntimeException('Failed to start Paymos database transaction.');
         }
@@ -597,41 +683,231 @@ final class PdoDbDriver implements DbDriverInterface
 
     public function commit(): bool
     {
+        $conn = $this->syncConnection();
+        if ($conn !== null && $this->supportsLaravelTransactions($conn)) {
+            $conn->commit();
+            return true;
+        }
+
+        if ($this->savepointDepth > 0) {
+            $sp = 'paymos_sp_' . ($this->savepointDepth--);
+            return $this->pdo->exec('RELEASE SAVEPOINT ' . $sp) !== false;
+        }
+
         return $this->pdo->commit();
     }
 
     public function rollBack(): void
     {
+        $conn = $this->syncConnection();
+        if ($conn !== null && $this->supportsLaravelTransactions($conn)) {
+            if ((int) $conn->transactionLevel() > 0) {
+                $conn->rollBack();
+                return;
+            }
+        }
+
+        if ($this->savepointDepth > 0) {
+            $sp = 'paymos_sp_' . ($this->savepointDepth--);
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->exec('ROLLBACK TO SAVEPOINT ' . $sp);
+                $this->pdo->exec('RELEASE SAVEPOINT ' . $sp);
+            }
+            return;
+        }
+
         if ($this->pdo->inTransaction()) {
             $this->pdo->rollBack();
         }
     }
 
     /**
+     * Map any lock name to two 31-bit non-negative integers so PostgreSQL's
+     * pg_try_advisory_lock(int4, int4) and pg_locks (unsigned oid classid/objid)
+     * always represent the exact same non-negative integers without SQLSTATE[22003].
+     *
      * @return array{0: int, 1: int}
      */
-    private static function pgAdvisoryKeys(string $name): array
+    public static function pgAdvisoryKeys(string $name): array
     {
         $hash = hash('sha256', $name, true);
         $parts = unpack('N2', substr($hash, 0, 8));
-        $k1 = (int) ($parts[1] ?? 0);
-        $k2 = (int) ($parts[2] ?? 0);
-        if ($k1 >= 0x80000000) {
-            $k1 -= 0x100000000;
-        }
-        if ($k2 >= 0x80000000) {
-            $k2 -= 0x100000000;
-        }
+        $k1 = ((int) ($parts[1] ?? 0)) & 0x7fffffff;
+        $k2 = ((int) ($parts[2] ?? 0)) & 0x7fffffff;
 
         return [$k1, $k2];
     }
 
     /**
-     * @param array<string, scalar|null> $where
-     * @param array<string, scalar>      $ltWhere
-     * @param array<string, scalar>      $lteWhere
-     * @param array<string, scalar>      $gteWhere
-     * @param array<string, scalar>      $gtWhere
+     * Enforce MySQL 5.7+/8.x's 64-character maximum on GET_LOCK() / IS_USED_LOCK() / RELEASE_LOCK().
+     */
+    public static function mysqlLockName(string $name): string
+    {
+        if (strlen($name) <= 64) {
+            return $name;
+        }
+
+        return 'pm:' . substr(hash('sha256', $name), 0, 60);
+    }
+
+    private function acquireFileLock(string $name, int $timeoutSeconds): bool
+    {
+        if (isset($this->fileLocks[$name]['fp']) && is_resource($this->fileLocks[$name]['fp'])) {
+            return true;
+        }
+
+        $lockPath = $this->lockFilePath($name);
+        $fp = @fopen($lockPath, 'c+');
+        if ($fp === false) {
+            return false;
+        }
+
+        $deadline = microtime(true) + max(0, $timeoutSeconds);
+        do {
+            if (@flock($fp, LOCK_EX | LOCK_NB)) {
+                $this->fileLocks[$name] = ['fp' => $fp, 'path' => $lockPath];
+                return true;
+            }
+            if (microtime(true) >= $deadline) {
+                @fclose($fp);
+                return false;
+            }
+            usleep(25000);
+        } while (true);
+    }
+
+    private function releaseFileLock(string $name): void
+    {
+        if (!isset($this->fileLocks[$name])) {
+            return;
+        }
+
+        $fp = $this->fileLocks[$name]['fp'];
+        unset($this->fileLocks[$name]);
+        if (is_resource($fp)) {
+            @flock($fp, LOCK_UN);
+            @fclose($fp);
+        }
+    }
+
+    private function lockFilePath(string $name): string
+    {
+        $dir = $this->resolveLockDirectory();
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0775, true);
+        }
+
+        $scope = $this->resolveFileLockScope();
+        $hash = hash('sha256', $scope . "\0" . $this->tablePrefix . "\0" . $name);
+
+        return rtrim($dir, '/\\') . DIRECTORY_SEPARATOR . 'paymos_' . $hash . '.lock';
+    }
+
+    private function resolveLockDirectory(): string
+    {
+        if ($this->lockDir !== null) {
+            return $this->lockDir;
+        }
+
+        if (function_exists('storage_path')) {
+            try {
+                $path = \storage_path('framework/cache/paymos-locks');
+                if (is_string($path) && trim($path) !== '') {
+                    return $path;
+                }
+            } catch (\Throwable $e) {
+                // Fall back to system temp directory outside a booted Laravel app.
+            }
+        }
+
+        return rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'paymos-paymenter-locks';
+    }
+
+    private function resolveFileLockScope(): string
+    {
+        if ($this->sqliteScopeKey !== null) {
+            return $this->sqliteScopeKey;
+        }
+
+        if ($this->driver === 'sqlite') {
+            try {
+                $stmt = $this->pdo->query('PRAGMA database_list');
+                if ($stmt !== false) {
+                    $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+                    foreach ($rows as $row) {
+                        if (($row['name'] ?? '') === 'main') {
+                            $file = trim((string) ($row['file'] ?? ''));
+                            if ($file !== '') {
+                                $real = realpath($file);
+                                $this->sqliteScopeKey = 'sqlite:' . ($real !== false ? $real : $file);
+                                return $this->sqliteScopeKey;
+                            }
+                            $this->sqliteScopeKey = 'sqlite-memory:' . spl_object_id($this->pdo);
+                            return $this->sqliteScopeKey;
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Fallback below.
+            }
+        }
+
+        $this->sqliteScopeKey = $this->driver . ':' . spl_object_id($this->pdo);
+
+        return $this->sqliteScopeKey;
+    }
+
+    private function syncConnection(): ?object
+    {
+        if ($this->connectionResolver === null) {
+            return null;
+        }
+
+        $connection = ($this->connectionResolver)();
+        if (!is_object($connection) || !method_exists($connection, 'getPdo')) {
+            throw new \RuntimeException('Laravel DB connection does not expose getPdo().');
+        }
+
+        $pdo = $connection->getPdo();
+        if (!$pdo instanceof \PDO) {
+            throw new \RuntimeException('Laravel DB connection did not return a PDO instance.');
+        }
+
+        if ($pdo !== $this->pdo) {
+            $this->pdo = $pdo;
+            $driverName = $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME);
+            $this->driver = is_string($driverName) ? strtolower($driverName) : 'mysql';
+            $this->sqliteScopeKey = null;
+            $this->savepointDepth = 0;
+        }
+
+        if (method_exists($connection, 'getTablePrefix')) {
+            $prefix = self::sanitizeTablePrefix((string) $connection->getTablePrefix());
+            if ($prefix !== $this->tablePrefix) {
+                $this->tablePrefix = $prefix;
+                $this->schemaEnsured = false;
+            }
+        }
+
+        return $connection;
+    }
+
+    private function supportsLaravelTransactions(object $connection): bool
+    {
+        return method_exists($connection, 'transactionLevel')
+            && method_exists($connection, 'beginTransaction')
+            && method_exists($connection, 'commit')
+            && method_exists($connection, 'rollBack');
+    }
+
+    /**
+     * @param array<string, scalar|null>                                                 $where
+     * @param array<string, scalar>                                                      $ltWhere
+     * @param array<string, scalar>                                                      $lteWhere
+     * @param array<string, scalar>                                                      $gteWhere
+     * @param array<string, scalar>                                                      $gtWhere
+     * @param array<string, list<scalar>>                                                $notInWhere
+     * @param array{columns: array{0: string, 1: string}, values: array{0: scalar, 1: scalar}}|null $keysetDesc
      * @return array{0: string, 1: list<scalar>}
      */
     private function buildWhere(
@@ -640,7 +916,9 @@ final class PdoDbDriver implements DbDriverInterface
         array $ltWhere,
         array $lteWhere,
         array $gteWhere,
-        array $gtWhere
+        array $gtWhere,
+        array $notInWhere = [],
+        ?array $keysetDesc = null
     ): array {
         $clauses = [];
         $params = [];
@@ -679,6 +957,31 @@ final class PdoDbDriver implements DbDriverInterface
             $params[] = $value;
         }
 
+        foreach ($notInWhere as $column => $values) {
+            $this->assertColumn($table, $column);
+            if ($values === []) {
+                continue;
+            }
+            $placeholders = implode(', ', array_fill(0, count($values), '?'));
+            $clauses[] = $column . ' NOT IN (' . $placeholders . ')';
+            foreach ($values as $v) {
+                $params[] = $v;
+            }
+        }
+
+        if ($keysetDesc !== null) {
+            $c1 = $keysetDesc['columns'][0];
+            $c2 = $keysetDesc['columns'][1];
+            $this->assertColumn($table, $c1);
+            $this->assertColumn($table, $c2);
+            $v1 = $keysetDesc['values'][0];
+            $v2 = $keysetDesc['values'][1];
+            $clauses[] = '((' . $c1 . ' < ?) OR (' . $c1 . ' = ? AND ' . $c2 . ' < ?))';
+            $params[] = $v1;
+            $params[] = $v1;
+            $params[] = $v2;
+        }
+
         return [implode(' AND ', $clauses), $params];
     }
 
@@ -705,6 +1008,31 @@ final class PdoDbDriver implements DbDriverInterface
         }
 
         return implode(', ', $safe);
+    }
+
+    private function tableName(string $table): string
+    {
+        $this->assertTable($table);
+
+        return $this->tablePrefix . $table;
+    }
+
+    private function indexName(string $base): string
+    {
+        return $this->tablePrefix . $base;
+    }
+
+    private static function sanitizeTablePrefix(string $prefix): string
+    {
+        $trimmed = trim($prefix);
+        if ($trimmed === '') {
+            return '';
+        }
+        if (preg_match('/^[A-Za-z0-9_]+$/D', $trimmed) !== 1) {
+            throw new \InvalidArgumentException('Invalid Paymos database table prefix.');
+        }
+
+        return $trimmed;
     }
 
     private function assertTable(string $table): void
@@ -740,7 +1068,10 @@ final class PdoDbDriver implements DbDriverInterface
 
     private function tablesExist(): bool
     {
-        $tables = array_keys(self::ALLOWED_TABLES);
+        $tables = array_map(
+            fn (string $table): string => $this->tablePrefix . $table,
+            array_keys(self::ALLOWED_TABLES)
+        );
         $placeholders = implode(', ', array_fill(0, count($tables), '?'));
 
         if ($this->driver === 'mysql') {

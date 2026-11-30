@@ -35,7 +35,7 @@ use Paymenter\Extensions\Gateways\Paymos\Internal\Translation;
 #[ExtensionMeta(
     name: 'Paymos',
     description: 'Accept USDT, USDC, USD1, DAI stablecoins and gold-backed XAUT payments via Paymos.',
-    version: '1.0.9',
+    version: '1.0.10',
     author: 'Paymos Labs',
     url: 'https://paymos.io',
     icon: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij48cmVjdCB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHJ4PSIxNCIgZmlsbD0iIzBCMEYxQSIvPjxwYXRoIGQ9Ik0yMiAxOGgxNGM3LjczIDAgMTMgNC43IDEzIDEycy01LjI3IDEyLTEzIDEyaC03djhoLTdWMTh6bTcgMTdoNi42YzMuODcgMCA2LjQtMi4wMiA2LjQtNXMtMi41My01LTYuNC01SDI5djEweiIgZmlsbD0iI0Y2NzYxNyIvPjwvc3ZnPg=='
@@ -60,6 +60,9 @@ class Paymos extends Gateway
     private $keyProvider = null;
 
     /** @var callable|null */
+    private $previousKeysProvider = null;
+
+    /** @var callable|null */
     private $refundNativeHandler = null;
 
     /** @var callable|null */
@@ -81,8 +84,8 @@ class Paymos extends Gateway
         }
 
         if (class_exists(\Filament\Support\Facades\FilamentView::class)) {
-            $renderHook = function (): string {
-                return $this->renderInvoiceRefundsHook();
+            $renderHook = function (...$args): string {
+                return $this->renderInvoiceRefundsHook($args);
             };
             $viewScopes = [
                 'App\\Admin\\Resources\\InvoiceResource\\Pages\\ViewInvoice',
@@ -104,10 +107,10 @@ class Paymos extends Gateway
             );
         }
 
-        if (class_exists(\Illuminate\Support\Facades\Schedule::class)) {
+        if ($this->shouldRegisterSchedule() && class_exists(\Illuminate\Support\Facades\Schedule::class)) {
             $event = \Illuminate\Support\Facades\Schedule::call(function (): void {
                 try {
-                    $this->runScheduledReconciliation(false);
+                    $this->runScheduledReconciliationFromWorker();
                 } catch (\Throwable $e) {
                     ($this->resolveLogger())('warning', 'Scheduled reconciliation failed: ' . Config::redactSecrets($e->getMessage()), []);
                 }
@@ -132,6 +135,45 @@ class Paymos extends Gateway
             $this->resolveDbDriver()->ensureSchema();
         } catch (\Throwable $e) {
             // Tables are also lazily ensured outside active transactions on first use.
+        }
+    }
+
+    /**
+     * Paymenter CreateGateway::afterCreate() calls enabled($record) rather than installed().
+     *
+     * @param mixed $extension
+     */
+    public function enabled($extension = null): void
+    {
+        $this->installed();
+    }
+
+    /**
+     * Paymenter EditGateway calls disabled($record); clear ephemeral device-connect state
+     * while preserving encrypted credentials so webhooks and refunds for in-flight invoices still work.
+     *
+     * @param mixed $extension
+     */
+    public function disabled($extension = null): void
+    {
+        try {
+            $this->makeCredentialStore()->clearState();
+        } catch (\Throwable $e) {
+            // Ignore cleanup errors if tables or app.key are unavailable.
+        }
+    }
+
+    /**
+     * Clear stored credentials and ephemeral connect state when the extension is uninstalled.
+     *
+     * @param mixed $extension
+     */
+    public function uninstalled($extension = null): void
+    {
+        try {
+            $this->makeCredentialStore()->clearCredentials();
+        } catch (\Throwable $e) {
+            // Ignore cleanup errors if tables are already dropped.
         }
     }
 
@@ -197,7 +239,7 @@ class Paymos extends Gateway
             return false;
         }
 
-        $normalized = AmountGuard::normalizeDecimal($total);
+        $normalized = self::normalizePaymenterMoney($total);
         if ($normalized === null || $normalized === '0' || $normalized[0] === '-') {
             return false;
         }
@@ -215,24 +257,35 @@ class Paymos extends Gateway
      */
     public function pay(Invoice $invoice, $total)
     {
-        $config = $this->loadActiveConfig();
-        $checkout = new CheckoutService(
-            $config,
-            $this->makeSnapshotStore(),
-            $this->makeClientFactory(),
-            $this->resolveClock(),
-            $this->resolveLogger()
-        );
-
-        $invoiceId = trim((string) $invoice->id);
-        $chargeAmount = $this->extractChargeAmount($invoice, $total);
-        $invoiceTotal = $this->extractInvoiceTotal($invoice);
-        $currency = $this->extractInvoiceCurrency($invoice);
-        $clientId = $this->extractClientId($invoice);
-        $items = $this->extractInvoiceItems($invoice);
-        $locale = $this->resolveLocale();
-
+        $locale = 'en';
         try {
+            $locale = $this->resolveLocale();
+
+            $invoiceStatus = strtolower(trim((string) ($invoice->status ?? '')));
+            if ($invoiceStatus !== '' && $invoiceStatus !== 'pending') {
+                return self::checkoutErrorHtml(Translation::text('payment_cannot_be_used', $locale));
+            }
+
+            $chargeAmount = $this->extractChargeAmount($invoice, $total);
+            if ($chargeAmount === '') {
+                return self::checkoutErrorHtml(Translation::text('payment_cannot_be_used', $locale));
+            }
+
+            $config = $this->loadActiveConfig();
+            $checkout = new CheckoutService(
+                $config,
+                $this->makeSnapshotStore(),
+                $this->makeClientFactory(),
+                $this->resolveClock(),
+                $this->resolveLogger()
+            );
+
+            $invoiceId = trim((string) $invoice->id);
+            $invoiceTotal = $this->extractInvoiceTotal($invoice);
+            $currency = $this->extractInvoiceCurrency($invoice);
+            $clientId = $this->extractClientId($invoice);
+            $items = $this->extractInvoiceItems($invoice);
+
             $result = $checkout->createCheckout([
                 'platform_ref' => $invoiceId,
                 'amount' => $chargeAmount,
@@ -242,11 +295,15 @@ class Paymos extends Gateway
                 'items' => $items,
                 'locale' => $locale,
             ]);
-        } catch (InvoiceReplacementBlockedException | ApiException $e) {
+
+            return $result['payment_url'];
+        } catch (\Throwable $e) {
+            ($this->resolveLogger())('warning', 'Paymos checkout failed: ' . Config::redactSecrets($e->getMessage()), [
+                'invoice_id' => isset($invoice->id) && is_scalar($invoice->id) ? (string) $invoice->id : '',
+            ]);
+
             return self::checkoutErrorHtml(CheckoutService::safeFailureMessage($e, $locale));
         }
-
-        return $result['payment_url'];
     }
 
     private static function checkoutErrorHtml(string $message): \Illuminate\Support\HtmlString
@@ -309,11 +366,8 @@ class Paymos extends Gateway
 
         $config = $this->loadWebhookConfig();
         $authorize = $this->adminAuthorizer ?: function (): void {
-            if (class_exists(\Illuminate\Support\Facades\Auth::class)) {
-                $user = \Illuminate\Support\Facades\Auth::user();
-                if ($user !== null && !$this->isAdminAuthorized(new Request(), 'admin.invoices.update', Invoice::class)) {
-                    throw new \RuntimeException('refund_admin_access_denied');
-                }
+            if (!$this->isAdminAuthorized(new Request(), 'admin.invoices.update', Invoice::class)) {
+                throw new \RuntimeException('refund_admin_access_denied');
             }
         };
 
@@ -388,8 +442,35 @@ class Paymos extends Gateway
             return $this->respondJson(200, $data);
         } catch (\InvalidArgumentException $e) {
             return $this->respondJson(400, ['error' => Config::redactSecrets($e->getMessage())]);
+        } catch (\RuntimeException $e) {
+            return $this->respondJson(400, [
+                'error' => $this->connectErrorMessage($e, $this->resolveLocale()),
+            ]);
         } catch (\Throwable $e) {
             return $this->respondJson(400, [
+                'error' => Translation::text('connect_failed', $this->resolveLocale()),
+            ]);
+        }
+    }
+
+    /**
+     * Protected admin route: POST /extensions/gateways/paymos/admin/connect/disconnect
+     *
+     * @return mixed
+     */
+    public function connectDisconnect(Request $request)
+    {
+        $authError = $this->enforceAdminRouteAuth($request, 'admin.gateways.update', \App\Models\Gateway::class, true);
+        if ($authError !== null) {
+            return $authError;
+        }
+
+        try {
+            $this->makeCredentialStore()->clearCredentials();
+
+            return $this->respondJson(200, ['status' => 'disconnected']);
+        } catch (\Throwable $e) {
+            return $this->respondJson(500, [
                 'error' => Translation::text('connect_failed', $this->resolveLocale()),
             ]);
         }
@@ -579,6 +660,13 @@ class Paymos extends Gateway
         return $this;
     }
 
+    public function setPreviousKeysProvider(callable $previousKeysProvider): self
+    {
+        $this->previousKeysProvider = $previousKeysProvider;
+
+        return $this;
+    }
+
     public function setRefundNativeHandler(callable $handler): self
     {
         $this->refundNativeHandler = $handler;
@@ -671,7 +759,8 @@ class Paymos extends Gateway
         return new CredentialStore(
             $this->resolveDbDriver(),
             $this->keyProvider,
-            $this->resolveClock()
+            $this->resolveClock(),
+            $this->previousKeysProvider
         );
     }
 
@@ -750,9 +839,18 @@ class Paymos extends Gateway
             $transactionIds = [];
             if (isset($invoice->transactions) && is_iterable($invoice->transactions)) {
                 foreach ($invoice->transactions as $transaction) {
-                    if (is_object($transaction) && isset($transaction->transaction_id) && is_scalar($transaction->transaction_id)) {
-                        $transactionIds[] = (string) $transaction->transaction_id;
+                    if (!is_object($transaction) || !isset($transaction->transaction_id) || !is_scalar($transaction->transaction_id)) {
+                        continue;
                     }
+                    if (isset($transaction->status)) {
+                        $txStatus = $transaction->status instanceof \BackedEnum
+                            ? strtolower(trim((string) $transaction->status->value))
+                            : strtolower(trim((string) $transaction->status));
+                        if ($txStatus !== '' && $txStatus !== 'succeeded') {
+                            continue;
+                        }
+                    }
+                    $transactionIds[] = (string) $transaction->transaction_id;
                 }
             }
 
@@ -761,6 +859,7 @@ class Paymos extends Gateway
                 'amount' => $amount,
                 'total' => $total,
                 'currency' => $currency,
+                'status' => $status,
                 'is_paid' => ($status === 'paid'),
                 'transaction_ids' => $transactionIds,
             ];
@@ -820,14 +919,25 @@ class Paymos extends Gateway
                 return;
             }
             // Webhook retries and every reconcile pass repeat a review note: one letter a day per invoice and note.
-            if (class_exists(\Illuminate\Support\Facades\Cache::class)
-                && !\Illuminate\Support\Facades\Cache::add('paymos:admin-note:' . sha1($platformRef . "\n" . $note), 1, 86400)) {
+            // Check cache before sending and persist the cache marker ONLY after delivery succeeds so a transient
+            // mail/queue outage does not suppress retries for 24 hours.
+            $cacheKey = 'paymos:admin-note:' . sha1($platformRef . "\n" . $note);
+            $hasCache = class_exists(\Illuminate\Support\Facades\Cache::class);
+            if ($hasCache && method_exists(\Illuminate\Support\Facades\Cache::class, 'has')
+                && \Illuminate\Support\Facades\Cache::has($cacheKey)) {
                 return;
             }
             \App\Helpers\NotificationHelper::sendSystemEmailNotification(
                 'Paymos: invoice #' . $platformRef . ' needs review',
                 $note
             );
+            if ($hasCache) {
+                if (method_exists(\Illuminate\Support\Facades\Cache::class, 'put')) {
+                    \Illuminate\Support\Facades\Cache::put($cacheKey, 1, 86400);
+                } elseif (method_exists(\Illuminate\Support\Facades\Cache::class, 'add')) {
+                    \Illuminate\Support\Facades\Cache::add($cacheKey, 1, 86400);
+                }
+            }
         };
     }
 
@@ -923,9 +1033,8 @@ class Paymos extends Gateway
         }
 
         if ($expected === null) {
-            // In production Laravel's 'web' middleware already enforces PreventRequestForgery;
-            // if a session token is absent outside a booted session, require X-CSRF-TOKEN when present on header/body.
-            return true;
+            // Fail closed when session CSRF token is absent (misconfigured or bypassed web middleware).
+            return false;
         }
 
         $provided = $request->header('X-CSRF-TOKEN');
@@ -939,15 +1048,17 @@ class Paymos extends Gateway
     private function renderConnectHtml(bool $connected, string $locale): string
     {
         $labels = Translation::all($locale);
-        $webhookUrl = self::CALLBACK_PATH;
-        if (function_exists('url')) {
+        $gatewaySaved = $this->isGatewaySaved();
+        $webhookUrl = $this->buildExtensionUrl(self::CALLBACK_PATH, 'extensions.gateways.paymos.webhook');
+        $startUrl = $this->buildExtensionUrl('/extensions/gateways/paymos/admin/connect/start', 'extensions.gateways.paymos.admin.connect.start');
+        $pollUrl = $this->buildExtensionUrl('/extensions/gateways/paymos/admin/connect/poll', 'extensions.gateways.paymos.admin.connect.poll');
+        $disconnectUrl = $this->buildExtensionUrl('/extensions/gateways/paymos/admin/connect/disconnect', 'extensions.gateways.paymos.admin.connect.disconnect');
+
+        if (class_exists(\Illuminate\Support\Facades\View::class) && method_exists(\Illuminate\Support\Facades\View::class, 'addNamespace')) {
             try {
-                $generated = \url(self::CALLBACK_PATH);
-                if (is_string($generated) && trim($generated) !== '') {
-                    $webhookUrl = $generated;
-                }
+                \Illuminate\Support\Facades\View::addNamespace('paymos', __DIR__ . '/resources/views');
             } catch (\Throwable $e) {
-                // Keep canonical relative callback path outside booted request.
+                // Ignore outside booted view factory.
             }
         }
 
@@ -955,8 +1066,12 @@ class Paymos extends Gateway
             try {
                 return (string) \view('paymos::connect', [
                     'connected' => $connected,
+                    'gatewaySaved' => $gatewaySaved,
                     'labels' => $labels,
                     'webhookUrl' => $webhookUrl,
+                    'startUrl' => $startUrl,
+                    'pollUrl' => $pollUrl,
+                    'disconnectUrl' => $disconnectUrl,
                 ])->render();
             } catch (\Throwable $e) {
                 // Fall back to static safe HTML when Blade is not booted.
@@ -974,14 +1089,21 @@ class Paymos extends Gateway
             'UTF-8'
         );
         $escapedWebhook = htmlspecialchars($webhookUrl, ENT_QUOTES, 'UTF-8');
+        $saveFirstHtml = !$gatewaySaved
+            ? '<p id="paymos-connect-save-first">' . htmlspecialchars($labels['connect_save_first'], ENT_QUOTES, 'UTF-8') . '</p>'
+            : '';
 
         return '<div id="paymos-connect-panel"><p>' . $status . '</p>'
             . '<p><code>' . $escapedWebhook . '</code></p>'
-            . '<button type="button" id="paymos-connect-button">' . $button . '</button>'
+            . '<button type="button" id="paymos-connect-button"' . (!$gatewaySaved ? ' disabled' : '') . '>' . $button . '</button>'
+            . $saveFirstHtml
             . '<div id="paymos-connect-status"></div></div>';
     }
 
-    private function renderInvoiceRefundsHook(): string
+    /**
+     * @param list<mixed> $hookArgs
+     */
+    private function renderInvoiceRefundsHook(array $hookArgs = []): string
     {
         if (!function_exists('request') || !function_exists('view')) {
             return '';
@@ -996,17 +1118,7 @@ class Paymos extends Gateway
                 return '';
             }
 
-            $route = method_exists($request, 'route') ? $request->route() : null;
-            if (!is_object($route)) {
-                return '';
-            }
-
-            $record = method_exists($route, 'parameter') ? $route->parameter('record') : null;
-            if (!$this->isInvoiceResourceRoute($route, $record)) {
-                return '';
-            }
-
-            $invoiceId = $record instanceof Invoice ? (string) $record->id : (is_scalar($record) ? trim((string) $record) : '');
+            $invoiceId = $this->resolveInvoiceIdForRenderHook($request, $hookArgs);
             if ($invoiceId === '') {
                 return '';
             }
@@ -1016,15 +1128,312 @@ class Paymos extends Gateway
                 return '';
             }
 
+            if (class_exists(\Illuminate\Support\Facades\View::class) && method_exists(\Illuminate\Support\Facades\View::class, 'addNamespace')) {
+                try {
+                    \Illuminate\Support\Facades\View::addNamespace('paymos', __DIR__ . '/resources/views');
+                } catch (\Throwable $e) {
+                    // Ignore outside booted view factory.
+                }
+            }
+
             $config = $this->loadWebhookConfig();
             $adapter = $this->makeRefundAdapter($config, static function (): void {
             });
             $panel = $adapter->panel($invoiceId, $this->resolveLocale());
 
-            return (string) \view('paymos::refunds-panel', ['panel' => $panel])->render();
+            return (string) \view('paymos::refunds-panel', [
+                'panel' => $panel,
+                'submitUrl' => $this->buildExtensionUrl('/extensions/gateways/paymos/admin/refunds/submit', 'extensions.gateways.paymos.admin.refunds.submit'),
+                'checkUrl' => $this->buildExtensionUrl('/extensions/gateways/paymos/admin/refunds/check', 'extensions.gateways.paymos.admin.refunds.check'),
+            ])->render();
         } catch (\Throwable $e) {
             return '';
         }
+    }
+
+    /**
+     * Resolve the Invoice ID strictly on InvoiceResource view/edit pages — including Livewire
+     * update requests (POST /paymenter/update) where $request->route() is paymenter.livewire.update.
+     *
+     * @param list<mixed> $hookArgs
+     */
+    private function resolveInvoiceIdForRenderHook(Request $request, array $hookArgs): string
+    {
+        // 1. Direct Filament render-hook arguments (when Filament passes ['record' => Invoice] or Invoice).
+        foreach ($hookArgs as $arg) {
+            if ($arg instanceof Invoice) {
+                return trim((string) $arg->id);
+            }
+            if (is_array($arg) && isset($arg['record']) && $arg['record'] instanceof Invoice) {
+                return trim((string) $arg['record']->id);
+            }
+            if (is_object($arg) && method_exists($arg, 'getRecord')) {
+                try {
+                    $rec = $arg->getRecord();
+                    if ($rec instanceof Invoice) {
+                        return trim((string) $rec->id);
+                    }
+                } catch (\Throwable $e) {
+                    // Continue to route inspection.
+                }
+            }
+        }
+
+        $route = method_exists($request, 'route') ? $request->route() : null;
+        if (is_object($route)) {
+            $record = method_exists($route, 'parameter') ? $route->parameter('record') : null;
+            if ($this->isInvoiceResourceRoute($route, $record)) {
+                return $record instanceof Invoice
+                    ? trim((string) $record->id)
+                    : (is_scalar($record) ? trim((string) $record) : '');
+            }
+        }
+
+        // 2. Livewire subsequent updates (POST /paymenter/update, paymenter.livewire.update):
+        // resolve the originating InvoiceResource route cleanly without relaxing non-invoice guards.
+        if (!$this->isLivewireUpdateRequest($request, $route)) {
+            return '';
+        }
+
+        $previousUrl = $this->resolveLivewirePageUrl($request);
+        if ($previousUrl !== '') {
+            if (
+                class_exists(\Illuminate\Support\Facades\Route::class)
+                && method_exists(\Illuminate\Support\Facades\Route::class, 'getRoutes')
+                && method_exists(Request::class, 'create')
+            ) {
+                try {
+                    $routes = \Illuminate\Support\Facades\Route::getRoutes();
+                    if (is_object($routes) && method_exists($routes, 'match')) {
+                        $matched = $routes->match(Request::create($previousUrl, 'GET'));
+                        if (is_object($matched)) {
+                            $matchedRecord = method_exists($matched, 'parameter') ? $matched->parameter('record') : null;
+                            if ($this->isInvoiceResourceRoute($matched, $matchedRecord)) {
+                                return $matchedRecord instanceof Invoice
+                                    ? trim((string) $matchedRecord->id)
+                                    : (is_scalar($matchedRecord) ? trim((string) $matchedRecord) : '');
+                            }
+                            return '';
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    // Fall through to Livewire snapshot inspection.
+                }
+            }
+        }
+
+        return $this->extractInvoiceIdFromLivewireSnapshot($request);
+    }
+
+    private function isLivewireUpdateRequest(Request $request, ?object $route): bool
+    {
+        if (is_object($route) && method_exists($route, 'getName')) {
+            $name = strtolower(trim((string) ($route->getName() ?? '')));
+            if ($name === 'paymenter.livewire.update' || str_ends_with($name, 'livewire.update') || str_ends_with($name, 'livewire.message')) {
+                return true;
+            }
+        }
+
+        $lwHeader = $request->header('X-Livewire');
+        return is_string($lwHeader) && trim($lwHeader) !== '';
+    }
+
+    private function resolveLivewirePageUrl(Request $request): string
+    {
+        if (method_exists($request, 'livewireUrl')) {
+            try {
+                $lwUrl = $request->livewireUrl();
+                if (is_string($lwUrl) && trim($lwUrl) !== '') {
+                    return trim($lwUrl);
+                }
+            } catch (\Throwable $e) {
+                // Fall back to Referer / url()->previous().
+            }
+        }
+
+        $referer = $request->header('Referer');
+        if (is_string($referer) && trim($referer) !== '') {
+            return trim($referer);
+        }
+
+        if (function_exists('url')) {
+            try {
+                $urlGen = \url();
+                if (is_object($urlGen) && method_exists($urlGen, 'previous')) {
+                    $prev = $urlGen->previous();
+                    if (is_string($prev) && trim($prev) !== '') {
+                        return trim($prev);
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Ignore outside booted URL generator.
+            }
+        }
+
+        return '';
+    }
+
+    private function extractInvoiceIdFromLivewireSnapshot(Request $request): string
+    {
+        $payload = $this->extractRequestPayload($request);
+        $components = isset($payload['components']) && is_array($payload['components']) ? $payload['components'] : [];
+        foreach ($components as $component) {
+            if (!is_array($component) || !isset($component['snapshot']) || !is_string($component['snapshot'])) {
+                continue;
+            }
+            $snapshot = json_decode($component['snapshot'], true);
+            if (!is_array($snapshot) || !isset($snapshot['memo']) || !is_array($snapshot['memo'])) {
+                continue;
+            }
+            $memoName = strtolower(trim((string) ($snapshot['memo']['name'] ?? '')));
+            $memoPath = trim((string) ($snapshot['memo']['path'] ?? ''));
+            $isInvoiceComponent = str_contains($memoName, 'invoice-resource.pages.edit-invoice')
+                || str_contains($memoName, 'invoice-resource.pages.view-invoice');
+            if (!$isInvoiceComponent) {
+                continue;
+            }
+            if (preg_match('#(?:^|/)invoices/([A-Za-z0-9_-]+)(?:/edit)?/?$#', $memoPath, $matches) === 1) {
+                return $matches[1];
+            }
+        }
+
+        return '';
+    }
+
+    private function isGatewaySaved(): bool
+    {
+        if (
+            class_exists(\Illuminate\Support\Facades\Route::class)
+            && method_exists(\Illuminate\Support\Facades\Route::class, 'has')
+        ) {
+            try {
+                if (!\Illuminate\Support\Facades\Route::has('extensions.gateways.paymos.admin.connect.start')) {
+                    return false;
+                }
+            } catch (\Throwable $e) {
+                // Ignore outside booted router.
+            }
+        }
+
+        if (
+            class_exists(\App\Models\Gateway::class)
+            && method_exists(\App\Models\Gateway::class, 'where')
+        ) {
+            try {
+                $query = \App\Models\Gateway::where('extension', 'Paymos');
+                if (is_object($query) && method_exists($query, 'exists')) {
+                    return (bool) $query->exists();
+                }
+                if (is_object($query) && method_exists($query, 'first')) {
+                    return $query->first() !== null;
+                }
+            } catch (\Throwable $e) {
+                // Ignore if Eloquent is not booted.
+            }
+        }
+
+        return true;
+    }
+
+    private function buildExtensionUrl(string $path, ?string $routeName = null): string
+    {
+        if ($routeName !== null && function_exists('route')) {
+            try {
+                $generated = \route($routeName);
+                if (is_string($generated) && trim($generated) !== '') {
+                    return $generated;
+                }
+            } catch (\Throwable $e) {
+                // Fall back to url() / relative path.
+            }
+        }
+
+        if (function_exists('url')) {
+            try {
+                $generated = \url($path);
+                if (is_string($generated) && trim($generated) !== '') {
+                    return $generated;
+                }
+            } catch (\Throwable $e) {
+                // Keep canonical relative path outside booted request.
+            }
+        }
+
+        return $path;
+    }
+
+    private function shouldRegisterSchedule(): bool
+    {
+        if (function_exists('app')) {
+            try {
+                $app = \app();
+                if (is_object($app) && method_exists($app, 'runningInConsole')) {
+                    return (bool) $app->runningInConsole();
+                }
+            } catch (\Throwable $e) {
+                return true;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Execute scheduled reconciliation with fresh gateway settings and live DB connection
+     * when running inside long-lived `php artisan schedule:work` workers.
+     */
+    private function runScheduledReconciliationFromWorker(): void
+    {
+        if ($this->dbDriver === null && $this->transport === null && $this->clock === null) {
+            if (class_exists(ExtensionHelper::class) && method_exists(ExtensionHelper::class, 'getGateway')) {
+                try {
+                    $fresh = ExtensionHelper::getGateway('Paymos');
+                    if ($fresh instanceof self) {
+                        $fresh->runScheduledReconciliation(false);
+                        return;
+                    }
+                } catch (\Throwable $e) {
+                    // Fall back to fresh settings lookup or current instance.
+                }
+            }
+
+            if (class_exists(\App\Models\Gateway::class) && method_exists(\App\Models\Gateway::class, 'where')) {
+                try {
+                    $query = \App\Models\Gateway::where('extension', 'Paymos');
+                    $record = (is_object($query) && method_exists($query, 'first')) ? $query->first() : null;
+                    if (is_object($record) && isset($record->settings) && is_iterable($record->settings)) {
+                        $freshConfig = [];
+                        foreach ($record->settings as $setting) {
+                            if (is_object($setting) && isset($setting->key) && is_scalar($setting->key)) {
+                                $freshConfig[(string) $setting->key] = $setting->value ?? null;
+                            }
+                        }
+                        if ($freshConfig !== []) {
+                            (new self($freshConfig))->runScheduledReconciliation(false);
+                            return;
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    // Fall back to current instance (which still resolves fresh PDO via PdoDbDriver::fromLaravel()).
+                }
+            }
+        }
+
+        $this->runScheduledReconciliation(false);
+    }
+
+    private function connectErrorMessage(\RuntimeException $e, string $locale): string
+    {
+        $raw = Config::redactSecrets(trim($e->getMessage()));
+        $prefix = 'Paymos connection failed: ';
+        if (str_starts_with($raw, $prefix)) {
+            $detail = trim(substr($raw, strlen($prefix)));
+            if ($detail !== '') {
+                return $detail;
+            }
+        }
+
+        return Translation::text('connect_failed', $locale);
     }
 
     /**
@@ -1167,25 +1576,36 @@ class Paymos extends Gateway
      * Priority: $invoice->remaining first (for partially credited/paid Paymenter invoices),
      * then $total argument, then $invoice->total.
      *
+     * CRITICAL: If $invoice->remaining (or $total) is explicitly present and <= 0 (already paid
+     * or fully covered by credits), return '' immediately — NEVER fall through to $invoice->total.
+     *
      * @param mixed $total
      */
     private function extractChargeAmount(Invoice $invoice, $total): string
     {
-        if (isset($invoice->remaining) && is_scalar($invoice->remaining)) {
-            $norm = AmountGuard::normalizeDecimal((string) $invoice->remaining);
-            if ($norm !== null && $norm !== '0' && $norm[0] !== '-') {
+        if (isset($invoice->remaining) && is_scalar($invoice->remaining) && trim((string) $invoice->remaining) !== '') {
+            $norm = self::normalizePaymenterMoney($invoice->remaining);
+            if ($norm !== null) {
+                if ($norm === '0' || $norm[0] === '-') {
+                    return '';
+                }
                 return $norm;
             }
         }
 
-        $normTotalArg = AmountGuard::normalizeDecimal($total);
-        if ($normTotalArg !== null && $normTotalArg !== '0' && $normTotalArg[0] !== '-') {
-            return $normTotalArg;
+        if ($total !== null && is_scalar($total) && trim((string) $total) !== '') {
+            $normTotalArg = self::normalizePaymenterMoney($total);
+            if ($normTotalArg !== null) {
+                if ($normTotalArg === '0' || $normTotalArg[0] === '-') {
+                    return '';
+                }
+                return $normTotalArg;
+            }
         }
 
-        if (isset($invoice->total) && is_scalar($invoice->total)) {
-            $normTotal = AmountGuard::normalizeDecimal((string) $invoice->total);
-            if ($normTotal !== null) {
+        if (isset($invoice->total) && is_scalar($invoice->total) && trim((string) $invoice->total) !== '') {
+            $normTotal = self::normalizePaymenterMoney($invoice->total);
+            if ($normTotal !== null && $normTotal !== '0' && $normTotal[0] !== '-') {
                 return $normTotal;
             }
         }
@@ -1196,7 +1616,10 @@ class Paymos extends Gateway
     private function extractInvoiceRemainingOrTotal(Invoice $invoice): string
     {
         if (isset($invoice->remaining) && is_scalar($invoice->remaining) && trim((string) $invoice->remaining) !== '') {
-            return trim((string) $invoice->remaining);
+            $norm = self::normalizePaymenterMoney($invoice->remaining);
+            if ($norm !== null) {
+                return $norm;
+            }
         }
 
         return $this->extractInvoiceTotal($invoice);
@@ -1205,10 +1628,31 @@ class Paymos extends Gateway
     private function extractInvoiceTotal(Invoice $invoice): string
     {
         if (isset($invoice->total) && is_scalar($invoice->total) && trim((string) $invoice->total) !== '') {
-            return trim((string) $invoice->total);
+            $norm = self::normalizePaymenterMoney($invoice->total);
+            if ($norm !== null) {
+                return $norm;
+            }
         }
 
         return '';
+    }
+
+    /**
+     * Normalize Paymenter monetary values (decimal(17, 2)).
+     * Paymenter v1.5.x computes $invoice->remaining with PHP float subtraction, producing
+     * values like 0.099999999999994 (100.10 - 100.00) or 1.0E-5; formatting floats at
+     * Paymenter's 2-decimal precision eliminates drift and scientific notation cleanly.
+     */
+    private static function normalizePaymenterMoney(mixed $value): ?string
+    {
+        if (is_float($value)) {
+            if (!is_finite($value)) {
+                return null;
+            }
+            return AmountGuard::normalizeDecimal(number_format($value, 2, '.', ''));
+        }
+
+        return AmountGuard::normalizeDecimal($value);
     }
 
     private function extractInvoiceCurrency(Invoice $invoice): string

@@ -17,11 +17,11 @@ Accept **4 stablecoins (`USDT`, `USDC`, `USD1`, `DAI`)** and **gold-backed `XAUT
 - An **HTTPS** panel URL (`APP_URL`) — connecting over plain HTTP is rejected
 - A Paymos account with the target project selected in the Paymos dashboard
 
-No Composer step is required on the Paymenter host: the release package bundles `paymos/php-sdk` under `Paymos/vendor/paymos/php-sdk/`. Admin and checkout copy ships in 6 locales: English (`en`), Russian (`ru`), German (`de`), Spanish (`es`), Turkish (`tr`), and Simplified Chinese (`zh-Hans`).
+No Composer step is required on the Paymenter host: the release package bundles `paymos/php-sdk` (`^1.12.0`) under `Paymos/vendor/paymos/php-sdk/` and prepends its own autoloader so older SDK copies in Paymenter's root `vendor/` cannot shadow it. Admin and checkout copy ships in 6 locales: English (`en`), Russian (`ru`), German (`de`), Spanish (`es`), Turkish (`tr`), and Simplified Chinese (`zh-Hans`).
 
 ## Install and connect
 
-1. Download the latest `paymos-paymenter.zip` package from [GitHub Releases](https://github.com/Paymos-labs/paymenter/releases/latest).
+1. Download the latest `paymos-paymenter-vX.Y.Z.zip` package from [GitHub Releases](https://github.com/Paymos-labs/paymenter/releases/latest).
 2. Extract the archive into your Paymenter `extensions/Gateways/` directory so the layout is:
 
    ```text
@@ -59,7 +59,7 @@ After connecting, the gateway settings expose only **Connection** (Connect / Rec
 
 ## Secret storage
 
-Provisioned Sandbox and Live credentials and temporary device-flow state are sealed inside an authenticated **AES-256-GCM** envelope (`AesGcmEnvelope`) keyed from Laravel's `config('app.key')` and stored in `paymos_settings`. Secrets are never rendered back into HTML, logs, or error messages. Reconnect if you change your panel URL, revoke a Payment key, or rotate a webhook secret.
+Provisioned Sandbox and Live credentials and temporary device-flow state are sealed inside an authenticated **AES-256-GCM** envelope (`AesGcmEnvelope`) keyed from Laravel's `config('app.key')` (with automatic decryption fallback and transparent re-sealing across Laravel's `APP_PREVIOUS_KEYS` rotation list) and stored in `paymos_settings`. Secrets are never rendered back into HTML, logs, or error messages. Reconnect if you change your panel URL, revoke a Payment key, or rotate a webhook secret.
 
 ## Checkout and invoice lifecycle
 

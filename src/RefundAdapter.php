@@ -191,13 +191,13 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             throw new \InvalidArgumentException('Paymenter transaction is missing invoice_id.');
         }
 
-        $normalizedAmount = AmountGuard::normalizeDecimal($amount);
+        $normalizedAmount = AmountGuard::normalizeDecimal(self::normalizeMoney($amount));
         if ($normalizedAmount === null || $normalizedAmount === '0' || $normalizedAmount[0] === '-') {
             throw new \InvalidArgumentException('Refund amount must be a positive decimal.');
         }
 
-        if (isset($transaction->amount) && is_scalar($transaction->amount) && trim((string) $transaction->amount) !== '') {
-            if (!AmountGuard::amountsEqual($normalizedAmount, (string) $transaction->amount)) {
+        if (isset($transaction->amount) && is_scalar($transaction->amount) && self::normalizeMoney($transaction->amount) !== '') {
+            if (!AmountGuard::amountsEqual($normalizedAmount, self::normalizeMoney($transaction->amount))) {
                 throw new \InvalidArgumentException('Paymos supports full invoice refunds only; partial amounts are not supported.');
             }
         }
@@ -244,8 +244,17 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             $this->assertMapping($nativeSnapshot, $intent);
             $this->assertOriginalPaid($nativeSnapshot);
 
-            if ($intent->mode() === RefundStates::FULL && $this->buildFullDraft($nativeSnapshot) !== $intent->fullDraft()) {
-                throw new \RuntimeException('refund_native_draft_changed');
+            if ($intent->mode() === RefundStates::FULL) {
+                if ($this->buildFullDraft($nativeSnapshot) !== $intent->fullDraft()) {
+                    throw new \RuntimeException('refund_native_draft_changed');
+                }
+                if (
+                    array_key_exists('transaction', $nativeSnapshot)
+                    && !is_object($nativeSnapshot['transaction'])
+                    && empty($nativeSnapshot['unrecorded_paymos_payment'])
+                ) {
+                    throw new \RuntimeException('refund_native_transaction_missing');
+                }
             }
 
             $refundConfig = $this->credentialStore->refundConfig($intent->environment());
@@ -418,15 +427,36 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
 
         $markerKey = 'paymos_refund_' . $intent->withdrawalId();
-        $this->store->outsideTransaction(function () use ($intent, $draft, $nativeSnapshot, $markerKey): void {
-            $this->nativeCall('refundLocally', [
-                'invoice_id' => $intent->paymentKey(),
-                'transaction' => $nativeSnapshot['transaction'],
-                'amount' => $draft['amount_decimal'],
-                'withdrawal_id' => $intent->withdrawalId(),
-                'marker_id' => $markerKey,
-            ]);
-        });
+        $unrecordedPaymosPayment = !is_object($nativeSnapshot['transaction'] ?? null)
+            && !empty($nativeSnapshot['unrecorded_paymos_payment']);
+
+        if ($unrecordedPaymosPayment) {
+            // CMSP-11 / cancelled-or-draft late payment: Paymos never created a Paymenter
+            // InvoiceTransaction (another gateway paid the invoice, or the invoice was cancelled/draft).
+            // Record the refund audit note and marker without debiting or cancelling Paymenter's invoice.
+            $this->store->outsideTransaction(function () use ($intent, $draft, $refund, $markerKey): void {
+                $this->nativeCall('recordUnrecordedRefundNote', [
+                    'invoice_id' => $intent->paymentKey(),
+                    'withdrawal_id' => $intent->withdrawalId(),
+                    'operation_id' => $intent->operationId(),
+                    'amount' => $draft['amount_decimal'],
+                    'currency' => $draft['currency'],
+                    'crypto_amount' => $refund->principalDecimal(),
+                    'asset' => $refund->currency() . '/' . $refund->network(),
+                    'marker_id' => $markerKey,
+                ]);
+            });
+        } else {
+            $this->store->outsideTransaction(function () use ($intent, $draft, $nativeSnapshot, $markerKey): void {
+                $this->nativeCall('refundLocally', [
+                    'invoice_id' => $intent->paymentKey(),
+                    'transaction' => $nativeSnapshot['transaction'],
+                    'amount' => $draft['amount_decimal'],
+                    'withdrawal_id' => $intent->withdrawalId(),
+                    'marker_id' => $markerKey,
+                ]);
+            });
+        }
 
         $this->snapshots->recordRefundMarker((string) $mapping['external_order_id'], $markerKey, [
             'mode' => RefundStates::FULL,
@@ -435,6 +465,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             'amount_minor' => $draft['amount_minor'],
             'currency' => $draft['currency'],
             'native_id' => $markerKey,
+            'unrecorded_payment' => $unrecordedPaymosPayment,
         ]);
 
         return $this->inspect($intent->operationId());
@@ -474,8 +505,13 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         if (
             ($wire['type'] ?? '') !== 'refund'
             || !isset($wire['withdrawal_id'], $wire['invoice_id'], $wire['project_id'], $wire['is_test'])
+            || !is_bool($wire['is_test'])
         ) {
             throw new \RuntimeException('refund_callback_scope_missing');
+        }
+
+        if ($wire['is_test'] !== ($environment === Config::ENV_SANDBOX)) {
+            throw new \RuntimeException('refund_callback_scope_conflict');
         }
 
         $withdrawalId = (string) $wire['withdrawal_id'];
@@ -487,14 +523,31 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         if ($intent === null) {
             // Check if this withdrawal belongs to a Paymenter invoice (Dashboard-initiated refund).
             $snap = $this->snapshots->findByPaymosInvoiceId((string) $wire['invoice_id']);
-            if ($snap !== null && isset($wire['external_order_id'], $wire['mode'])) {
+            if ($snap === null) {
+                // Refund belongs to another store or manual invoice sharing this Paymos project: ignore cleanly (HTTP 200).
+                return;
+            }
+
+            $modeValue = isset($wire['mode']) && is_string($wire['mode']) ? trim($wire['mode']) : '';
+            $refundModeValue = isset($wire['refund_mode']) && is_string($wire['refund_mode']) ? trim($wire['refund_mode']) : '';
+            if ($modeValue !== '' && $refundModeValue !== '' && $modeValue !== $refundModeValue) {
+                throw new \RuntimeException('refund_callback_scope_conflict');
+            }
+            $effectiveMode = $modeValue !== '' ? $modeValue : $refundModeValue;
+
+            if (
+                isset($wire['external_order_id'])
+                && is_string($wire['external_order_id'])
+                && trim($wire['external_order_id']) !== ''
+                && $effectiveMode !== ''
+            ) {
                 $this->observeExternal([
                     'withdrawal_id' => $withdrawalId,
                     'invoice_id' => (string) $wire['invoice_id'],
                     'project_id' => (string) $wire['project_id'],
-                    'mode' => (string) ($wire['mode'] ?? $wire['refund_mode'] ?? ''),
-                    'external_order_id' => (string) $wire['external_order_id'],
-                    'is_test' => (bool) $wire['is_test'],
+                    'mode' => $effectiveMode,
+                    'external_order_id' => trim($wire['external_order_id']),
+                    'is_test' => $wire['is_test'],
                 ], $environment);
                 return;
             }
@@ -716,15 +769,33 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             $this->assertOriginalPaid($nativeSnapshot);
             $draft = $this->buildFullDraft($nativeSnapshot);
 
-            $this->store->outsideTransaction(function () use ($paymentKey, $nativeSnapshot, $draft, $refund, $markerKey): void {
-                $this->nativeCall('refundLocally', [
-                    'invoice_id' => $paymentKey,
-                    'transaction' => $nativeSnapshot['transaction'],
-                    'amount' => $draft['amount_decimal'],
-                    'withdrawal_id' => $refund->withdrawalId(),
-                    'marker_id' => $markerKey,
-                ]);
-            });
+            $unrecordedPaymosPayment = !is_object($nativeSnapshot['transaction'] ?? null)
+                && !empty($nativeSnapshot['unrecorded_paymos_payment']);
+
+            if ($unrecordedPaymosPayment) {
+                $this->store->outsideTransaction(function () use ($paymentKey, $draft, $refund, $markerKey): void {
+                    $this->nativeCall('recordUnrecordedRefundNote', [
+                        'invoice_id' => $paymentKey,
+                        'withdrawal_id' => $refund->withdrawalId(),
+                        'operation_id' => $markerKey,
+                        'amount' => $draft['amount_decimal'],
+                        'currency' => $draft['currency'],
+                        'crypto_amount' => $refund->principalDecimal(),
+                        'asset' => $refund->currency() . '/' . $refund->network(),
+                        'marker_id' => $markerKey,
+                    ]);
+                });
+            } else {
+                $this->store->outsideTransaction(function () use ($paymentKey, $nativeSnapshot, $draft, $refund, $markerKey): void {
+                    $this->nativeCall('refundLocally', [
+                        'invoice_id' => $paymentKey,
+                        'transaction' => $nativeSnapshot['transaction'],
+                        'amount' => $draft['amount_decimal'],
+                        'withdrawal_id' => $refund->withdrawalId(),
+                        'marker_id' => $markerKey,
+                    ]);
+                });
+            }
 
             $this->snapshots->recordRefundMarker((string) $snapshot['external_order_id'], $markerKey, [
                 'mode' => RefundStates::FULL,
@@ -733,6 +804,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                 'currency' => $draft['currency'],
                 'native_id' => $markerKey,
                 'external' => true,
+                'unrecorded_payment' => $unrecordedPaymosPayment,
             ]);
             $this->store->markExternalProjected($refund->withdrawalId(), $markerKey, null);
         });
@@ -845,10 +917,11 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             $availableModes = [];
             if (is_array($nativeSnapshot) && !$reconnectRequired && !$blocked) {
                 $invoicePaid = strtolower(trim((string) ($nativeSnapshot['invoice']['status'] ?? ''))) === 'paid';
+                $invoiceEligible = $invoicePaid || !empty($nativeSnapshot['unrecorded_paymos_payment']);
                 $mappingStatus = strtolower(trim((string) ($nativeSnapshot['mapping']['status'] ?? '')));
                 $notRefunded = empty($nativeSnapshot['transaction_refunded']);
 
-                if ($invoicePaid && $notRefunded && !$hasCompletedFull) {
+                if ($invoiceEligible && $notRefunded && !$hasCompletedFull) {
                     $availableModes[] = RefundStates::FULL;
                     if (!$hasCompletedOver && $mappingStatus === 'paid_over') {
                         $availableModes[] = RefundStates::OVERPAYMENT;
@@ -927,13 +1000,33 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     {
         $invoice = $nativeSnapshot['invoice'] ?? [];
         $mapping = $nativeSnapshot['mapping'] ?? [];
+        $invoiceStatus = strtolower(trim((string) ($invoice['status'] ?? '')));
+        $mappingStatus = strtolower(trim((string) ($mapping['status'] ?? '')));
+
+        if (!empty($nativeSnapshot['unrecorded_paymos_payment'])) {
+            $mappingAmount = AmountGuard::normalizeDecimal(self::normalizeMoney($mapping['amount'] ?? ''));
+            if (
+                !in_array($invoiceStatus, ['paid', 'cancelled', 'draft'], true)
+                || !empty($nativeSnapshot['transaction_refunded'])
+                || !isset($invoice['currency'], $mapping['currency'])
+                || !in_array($mappingStatus, ['paid', 'paid_over'], true)
+                || trim((string) ($mapping['transaction_id'] ?? '')) === ''
+                || $mappingAmount === null
+                || $mappingAmount === '0'
+                || $mappingAmount[0] === '-'
+                || strtoupper((string) $invoice['currency']) !== strtoupper((string) $mapping['currency'])
+            ) {
+                throw new \RuntimeException('refund_original_full_paid_required');
+            }
+            return;
+        }
 
         if (
-            strtolower(trim((string) ($invoice['status'] ?? ''))) !== 'paid'
+            $invoiceStatus !== 'paid'
             || !empty($nativeSnapshot['transaction_refunded'])
             || !isset($invoice['amount'], $invoice['currency'], $mapping['amount'], $mapping['currency'])
-            || !in_array(strtolower((string) ($mapping['status'] ?? '')), ['paid', 'paid_over'], true)
-            || !AmountGuard::amountsEqual((string) $invoice['amount'], (string) $mapping['amount'])
+            || !in_array($mappingStatus, ['paid', 'paid_over'], true)
+            || !AmountGuard::amountsEqual(self::normalizeMoney($invoice['amount']), self::normalizeMoney($mapping['amount']))
             || strtoupper((string) $invoice['currency']) !== strtoupper((string) $mapping['currency'])
         ) {
             throw new \RuntimeException('refund_original_full_paid_required');
@@ -946,7 +1039,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
      */
     private function buildFullDraft(array $nativeSnapshot): array
     {
-        $amount = AmountGuard::normalizeDecimal((string) ($nativeSnapshot['mapping']['amount'] ?? ''));
+        $amount = AmountGuard::normalizeDecimal(self::normalizeMoney($nativeSnapshot['mapping']['amount'] ?? ''));
         $currency = strtoupper(trim((string) ($nativeSnapshot['mapping']['currency'] ?? '')));
         $origTxId = trim((string) ($nativeSnapshot['mapping']['transaction_id'] ?? ''));
 
@@ -1115,6 +1208,18 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             return ['ok' => true];
         }
 
+        if ($command === 'recordUnrecordedRefundNote') {
+            $this->log('info', 'Paymos refund completed for unrecorded/duplicate Paymos payment (Paymenter invoice ledger untouched)', [
+                'invoice_id' => (string) ($input['invoice_id'] ?? ''),
+                'withdrawal_id' => (string) ($input['withdrawal_id'] ?? ''),
+                'amount' => (string) ($input['amount'] ?? ''),
+                'currency' => (string) ($input['currency'] ?? ''),
+                'crypto_amount' => (string) ($input['crypto_amount'] ?? ''),
+                'asset' => (string) ($input['asset'] ?? ''),
+            ]);
+            return ['ok' => true];
+        }
+
         throw new \RuntimeException('refund_native_command_unknown');
     }
 
@@ -1234,13 +1339,13 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             $currency = strtoupper(trim((string) $invoice->currency->code));
         }
 
-        $txId = (string) ($mapping['transaction_id'] ?? '');
+        $txId = trim((string) ($mapping['transaction_id'] ?? ''));
         $transaction = null;
         $transactionRefunded = false;
-        if (class_exists(InvoiceTransaction::class)) {
+        if ($txId !== '' && class_exists(InvoiceTransaction::class)) {
             if (method_exists(InvoiceTransaction::class, 'where')) {
                 $query = InvoiceTransaction::where('invoice_id', $invoice->id);
-                if ($txId !== '' && is_object($query) && method_exists($query, 'where')) {
+                if (is_object($query) && method_exists($query, 'where')) {
                     $query = $query->where('transaction_id', $txId);
                 }
                 if (is_object($query) && method_exists($query, 'first')) {
@@ -1264,7 +1369,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             // Paymenter master records refunds in refunded_amount and keeps the status; any refund
             // already on the original transaction rules out another full refund.
             if (isset($transaction->refunded_amount) && is_scalar($transaction->refunded_amount)) {
-                $refunded = AmountGuard::normalizeDecimal((string) $transaction->refunded_amount);
+                $refunded = AmountGuard::normalizeDecimal(self::normalizeMoney($transaction->refunded_amount));
                 if ($refunded !== null && $refunded !== '0' && $refunded[0] !== '-') {
                     $transactionRefunded = true;
                 }
@@ -1284,21 +1389,45 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             }
         }
 
-        $invoiceAmount = (is_object($transaction) && isset($transaction->amount) && is_scalar($transaction->amount) && trim((string) $transaction->amount) !== '')
-            ? trim((string) $transaction->amount)
-            : (isset($invoice->total) && is_scalar($invoice->total) ? trim((string) $invoice->total) : '');
+        $invoiceStatus = strtolower(trim((string) ($invoice->status ?? '')));
+        $mappingStatus = strtolower(trim((string) ($mapping['status'] ?? '')));
+        $hasPaymosTransaction = is_object($transaction);
+        $unrecordedPaymosPayment = !$hasPaymosTransaction
+            && $txId !== ''
+            && in_array($mappingStatus, ['paid', 'paid_over'], true)
+            && in_array($invoiceStatus, ['paid', 'cancelled', 'draft'], true);
+
+        $invoiceAmount = ($hasPaymosTransaction && isset($transaction->amount) && self::normalizeMoney($transaction->amount) !== '')
+            ? self::normalizeMoney($transaction->amount)
+            : ($unrecordedPaymosPayment
+                ? self::normalizeMoney($mapping['amount'] ?? '')
+                : (isset($invoice->total) ? self::normalizeMoney($invoice->total) : ''));
 
         return [
             'invoice' => [
                 'id' => (string) $invoice->id,
-                'status' => strtolower(trim((string) ($invoice->status ?? ''))),
+                'status' => $invoiceStatus,
                 'amount' => $invoiceAmount,
                 'currency' => $currency,
             ],
             'mapping' => $mapping,
             'transaction' => $transaction,
+            'has_paymos_transaction' => $hasPaymosTransaction,
+            'unrecorded_paymos_payment' => $unrecordedPaymosPayment,
             'transaction_refunded' => $transactionRefunded,
         ];
+    }
+
+    private static function normalizeMoney(mixed $value): string
+    {
+        if (is_float($value)) {
+            return is_finite($value) ? number_format($value, 2, '.', '') : '';
+        }
+        if (is_scalar($value)) {
+            return trim((string) $value);
+        }
+
+        return '';
     }
 
     private static function isValidUuidV4(string $token): bool

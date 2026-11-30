@@ -17,11 +17,11 @@ Acepte **4 stablecoins (`USDT`, `USDC`, `USD1`, `DAI`)** y **`XAUT` respaldado p
 - Una URL de panel con **HTTPS** (`APP_URL`) — la conexión sobre HTTP sin cifrar se rechaza
 - Una cuenta de Paymos con el proyecto destino seleccionado en el panel de Paymos
 
-No hace falta ejecutar Composer en el servidor de Paymenter: el paquete de lanzamiento incluye `paymos/php-sdk` en `Paymos/vendor/paymos/php-sdk/`. Los textos del panel de administración y del checkout están disponibles en 6 idiomas: inglés (`en`), ruso (`ru`), alemán (`de`), español (`es`), turco (`tr`) y chino simplificado (`zh-Hans`).
+No hace falta ejecutar Composer en el servidor de Paymenter: el paquete de lanzamiento incluye `paymos/php-sdk` (`^1.12.0`) en `Paymos/vendor/paymos/php-sdk/` y registra su cargador automático con prioridad. Los textos del panel de administración y del checkout están disponibles en 6 idiomas: inglés (`en`), ruso (`ru`), alemán (`de`), español (`es`), turco (`tr`) y chino simplificado (`zh-Hans`).
 
 ## Instalación y conexión
 
-1. Descargue el último paquete `paymos-paymenter.zip` desde [GitHub Releases](https://github.com/Paymos-labs/paymenter/releases/latest).
+1. Descargue el último paquete `paymos-paymenter-vX.Y.Z.zip` desde [GitHub Releases](https://github.com/Paymos-labs/paymenter/releases/latest).
 2. Extraiga el archivo en el directorio `extensions/Gateways/` de su instalación de Paymenter para obtener esta estructura:
 
    ```text

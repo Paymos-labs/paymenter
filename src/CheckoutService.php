@@ -84,113 +84,131 @@ final class CheckoutService
         $rawItems = isset($context['items']) && is_iterable($context['items']) ? $context['items'] : [];
         $products = self::extractProducts($rawItems);
 
-        $existing = $this->snapshots->findLatestForPlatformRef($platformRef);
+        return $this->snapshots->withInvoiceLock($platformRef, function () use (
+            $platformRef,
+            $normalizedAmount,
+            $normalizedInvoiceTotal,
+            $currency,
+            $clientId,
+            $products
+        ): array {
+            $existing = $this->snapshots->findLatestForPlatformRef($platformRef);
 
-        if ($existing !== null && self::isPendingIntent($existing)) {
-            // Replay the exact persisted intent before considering reuse or replacement.
-            $existing = $this->recoverPendingIntent($existing, $clientId, $products);
-        }
-
-        if ($existing !== null && !empty($existing['paid_late_noted'])) {
-            $this->blockPaidLate($existing, 'Paymos invoice was paid late and requires manual review.');
-        }
-
-        if ($existing !== null && $this->snapshotMatches($existing, $normalizedAmount, $currency)
-            && $this->keepsExistingInvoice($existing)) {
-            return [
-                'invoice_id' => (string) $existing['paymos_invoice_id'],
-                'payment_url' => (string) $existing['payment_url'],
-                'external_order_id' => (string) $existing['external_order_id'],
-                'reused' => true,
-            ];
-        }
-
-        if ($existing !== null && !self::isCreateFailed($existing)) {
-            $this->closeBeforeReplacing($existing);
-        }
-
-        $renewCount = $existing !== null ? ((int) ($existing['renewal_attempt'] ?? 0) + 1) : 0;
-        for ($collisions = 0; ; $collisions++) {
-            $externalOrderId = 'paymenter_' . $platformRef . '_' . $renewCount;
-
-            $payload = [
-                'project_id' => $this->config->projectId(),
-                'amount' => $normalizedAmount,
-                'currency' => $currency,
-                'external_order_id' => $externalOrderId,
-            ];
-            if ($clientId !== null) {
-                $payload['client_id'] = $clientId;
-            }
-            if ($products !== null) {
-                $payload['products'] = $products;
+            if ($existing !== null && self::isPendingIntent($existing)) {
+                // Replay the exact persisted intent before considering reuse or replacement.
+                $existing = $this->recoverPendingIntent($existing, $clientId, $products);
             }
 
-            // Persist STATUS_CREATING intent BEFORE sending POST /v1/invoices so a crash
-            // or dropped HTTP response replays this exact operation without minting a duplicate.
-            $intent = [
-                'external_order_id' => $externalOrderId,
-                'paymos_invoice_id' => self::pendingInvoiceId($externalOrderId),
-                'platform_ref' => $platformRef,
-                'client_id' => $clientId,
-                'amount' => $normalizedAmount,
-                'invoice_total' => $normalizedInvoiceTotal,
-                'currency' => $currency,
-                'environment' => $this->config->environment(),
-                'project_id' => $this->config->projectId(),
-                'payment_url' => '',
-                'status' => self::STATUS_CREATING,
-                'renewal_attempt' => $renewCount,
-            ];
-            $this->snapshots->save($intent);
-
-            try {
-                $response = $this->client()->invoices()->create($payload);
-            } catch (ApiException $e) {
-                $this->log('error', 'Paymos invoice creation failed', [
-                    'platform_ref' => $platformRef,
-                    'external_order_id' => $externalOrderId,
-                    'status_code' => $e->statusCode(),
-                    'code' => $e->errorCode(),
-                    'field' => $e->field(),
-                    'detail' => $this->config->sanitizeMessage((string) ($e->detail() ?? $e->getMessage())),
-                ]);
-                $this->endIntentIfRejected($externalOrderId, $e);
-                throw $e;
+            if ($existing !== null && !empty($existing['paid_late_noted'])) {
+                $this->blockPaidLate($existing, 'Paymos invoice was paid late and requires manual review.');
             }
 
-            // A new key comes back unpaid. An already final invoice belongs to another installation
-            // (or a lost local row) that used this key: binding it would book its money here.
-            $status = isset($response['status']) && is_scalar($response['status']) ? strtolower(trim((string) $response['status'])) : '';
-            if (!StatusMapper::isFinalStatus($status)) {
-                $bound = $this->bindCreatedInvoice($intent, $response);
-
+            if ($existing !== null && $this->snapshotMatches($existing, $normalizedAmount, $currency)
+                && $this->keepsExistingInvoice($existing)) {
                 return [
-                    'invoice_id' => (string) $bound['paymos_invoice_id'],
-                    'payment_url' => (string) $bound['payment_url'],
-                    'external_order_id' => (string) $bound['external_order_id'],
-                    'reused' => false,
+                    'invoice_id' => (string) $existing['paymos_invoice_id'],
+                    'payment_url' => (string) $existing['payment_url'],
+                    'external_order_id' => (string) $existing['external_order_id'],
+                    'reused' => true,
                 ];
             }
 
-            $this->snapshots->markCreateFailed($externalOrderId);
-            $foreignInvoiceId = isset($response['invoice_id']) && is_scalar($response['invoice_id']) ? (string) $response['invoice_id'] : '';
-            $this->log('warning', 'Paymos returned an already final invoice for a new external_order_id.', [
-                'platform_ref' => $platformRef,
-                'external_order_id' => $externalOrderId,
-                'paymos_invoice_id' => $foreignInvoiceId,
-                'status' => $status,
-            ]);
-            if ($collisions + 1 >= self::MAX_FOREIGN_INVOICE_RETRIES) {
-                throw new InvoiceReplacementBlockedException(InvoiceReplacementResult::blocked(
-                    $foreignInvoiceId,
-                    $status,
-                    $status === 'paid' || $status === 'paid_over' ? InvoiceReplacementResult::REASON_PAID : InvoiceReplacementResult::REASON_ENDED_UNPAID,
-                    'Paymos already holds a final invoice for ' . $externalOrderId . '.'
-                ));
+            if ($existing !== null && !self::isCreateFailed($existing)) {
+                $this->closeBeforeReplacing($existing);
             }
-            $renewCount++;
-        }
+
+            $renewCount = $existing !== null ? ((int) ($existing['renewal_attempt'] ?? 0) + 1) : 0;
+            for ($collisions = 0; ; $collisions++) {
+                $externalOrderId = 'paymenter_' . $platformRef . '_' . $renewCount;
+
+                $payload = [
+                    'project_id' => $this->config->projectId(),
+                    'amount' => $normalizedAmount,
+                    'currency' => $currency,
+                    'external_order_id' => $externalOrderId,
+                ];
+                if ($clientId !== null) {
+                    $payload['client_id'] = $clientId;
+                }
+                if ($products !== null) {
+                    $payload['products'] = $products;
+                }
+
+                // Persist STATUS_CREATING intent (including exact products[] and client_id) BEFORE
+                // sending POST /v1/invoices so a crash or dropped HTTP response replays the
+                // byte-identical payload without triggering 409 idempotency_conflict or minting duplicates.
+                $intentMeta = json_encode([
+                    'products_captured' => true,
+                    'products' => $products,
+                    'client_id_captured' => true,
+                    'client_id' => $clientId,
+                ], JSON_UNESCAPED_SLASHES);
+
+                $intent = [
+                    'external_order_id' => $externalOrderId,
+                    'paymos_invoice_id' => self::pendingInvoiceId($externalOrderId),
+                    'platform_ref' => $platformRef,
+                    'client_id' => $clientId,
+                    'payload_meta' => is_string($intentMeta) ? $intentMeta : null,
+                    'amount' => $normalizedAmount,
+                    'invoice_total' => $normalizedInvoiceTotal,
+                    'currency' => $currency,
+                    'environment' => $this->config->environment(),
+                    'project_id' => $this->config->projectId(),
+                    'payment_url' => '',
+                    'status' => self::STATUS_CREATING,
+                    'renewal_attempt' => $renewCount,
+                ];
+                $this->snapshots->save($intent);
+
+                try {
+                    $response = $this->client()->invoices()->create($payload);
+                } catch (ApiException $e) {
+                    $this->log('error', 'Paymos invoice creation failed', [
+                        'platform_ref' => $platformRef,
+                        'external_order_id' => $externalOrderId,
+                        'status_code' => $e->statusCode(),
+                        'code' => $e->errorCode(),
+                        'field' => $e->field(),
+                        'detail' => $this->config->sanitizeMessage((string) ($e->detail() ?? $e->getMessage())),
+                    ]);
+                    $this->endIntentIfRejected($externalOrderId, $e);
+                    throw $e;
+                }
+
+                // A new key comes back unpaid. An already final invoice belongs to another installation
+                // (or a lost local row) that used this key: binding it would book its money here.
+                $status = isset($response['status']) && is_scalar($response['status']) ? strtolower(trim((string) $response['status'])) : '';
+                if (!StatusMapper::isFinalStatus($status)) {
+                    $bound = $this->bindCreatedInvoice($intent, $response);
+
+                    return [
+                        'invoice_id' => (string) $bound['paymos_invoice_id'],
+                        'payment_url' => (string) $bound['payment_url'],
+                        'external_order_id' => (string) $bound['external_order_id'],
+                        'reused' => false,
+                    ];
+                }
+
+                $this->snapshots->markCreateFailed($externalOrderId);
+                $foreignInvoiceId = isset($response['invoice_id']) && is_scalar($response['invoice_id']) ? (string) $response['invoice_id'] : '';
+                $this->log('warning', 'Paymos returned an already final invoice for a new external_order_id.', [
+                    'platform_ref' => $platformRef,
+                    'external_order_id' => $externalOrderId,
+                    'paymos_invoice_id' => $foreignInvoiceId,
+                    'status' => $status,
+                ]);
+                if ($collisions + 1 >= self::MAX_FOREIGN_INVOICE_RETRIES) {
+                    throw new InvoiceReplacementBlockedException(InvoiceReplacementResult::blocked(
+                        $foreignInvoiceId,
+                        $status,
+                        $status === 'paid' || $status === 'paid_over' ? InvoiceReplacementResult::REASON_PAID : InvoiceReplacementResult::REASON_ENDED_UNPAID,
+                        'Paymos already holds a final invoice for ' . $externalOrderId . '.'
+                    ));
+                }
+                $renewCount++;
+            }
+        });
     }
 
     /**
@@ -202,14 +220,15 @@ final class CheckoutService
     }
 
     /**
-     * A definitive 4xx means Paymos did not create the invoice and never will for this payload:
-     * the intent ends so the next attempt is a new invoice for the current amount. 408, 429,
-     * 5xx and transport errors may hide a created invoice, so the intent stays for replay.
+     * A definitive payload-validation 4xx means Paymos did not create the invoice and never will
+     * for this payload: the intent ends so the next attempt is a new invoice for the current amount.
+     * 401/403 (auth/permission), 408/429, 409 (idempotency_conflict — invoice ALREADY exists on Paymos!),
+     * 5xx and transport errors may hide a live payable invoice, so the intent stays intact for replay.
      */
     private function endIntentIfRejected(string $externalOrderId, ApiException $e): bool
     {
         $statusCode = $e->statusCode();
-        if ($statusCode < 400 || $statusCode >= 500 || $statusCode === 408 || $statusCode === 429) {
+        if ($statusCode < 400 || $statusCode >= 500 || in_array($statusCode, [401, 403, 408, 409, 429], true)) {
             return false;
         }
 
@@ -310,12 +329,31 @@ final class CheckoutService
             'currency' => (string) $intent['currency'],
             'external_order_id' => (string) $intent['external_order_id'],
         ];
-        $effectiveClientId = self::sanitizeClientId($intent['client_id'] ?? $clientId);
+
+        $meta = null;
+        if (isset($intent['payload_meta']) && is_string($intent['payload_meta']) && trim($intent['payload_meta']) !== '') {
+            $decoded = json_decode($intent['payload_meta'], true);
+            if (is_array($decoded)) {
+                $meta = $decoded;
+            }
+        }
+
+        if (is_array($meta) && ($meta['client_id_captured'] ?? false) === true) {
+            $effectiveClientId = self::sanitizeClientId($meta['client_id'] ?? null);
+        } else {
+            $effectiveClientId = self::sanitizeClientId($intent['client_id'] ?? $clientId);
+        }
         if ($effectiveClientId !== null) {
             $payload['client_id'] = $effectiveClientId;
         }
-        if ($products !== null) {
-            $payload['products'] = $products;
+
+        if (is_array($meta) && ($meta['products_captured'] ?? false) === true) {
+            $replayProducts = isset($meta['products']) && is_array($meta['products']) ? $meta['products'] : null;
+        } else {
+            $replayProducts = $products;
+        }
+        if ($replayProducts !== null) {
+            $payload['products'] = $replayProducts;
         }
 
         $env = (string) ($intent['environment'] ?? $this->config->environment());
@@ -670,6 +708,15 @@ final class CheckoutService
      */
     private static function formatNonNegativeUnitAmount(mixed $raw): ?string
     {
+        if (is_float($raw)) {
+            if (!is_finite($raw)) {
+                return null;
+            }
+            $raw = abs($raw - round($raw, 2)) < 1e-9
+                ? number_format($raw, 2, '.', '')
+                : rtrim(rtrim(sprintf('%.8F', $raw), '0'), '.');
+        }
+
         $normalized = AmountGuard::normalizeDecimal($raw);
         if ($normalized === null || $normalized[0] === '-') {
             return null;

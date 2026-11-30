@@ -17,8 +17,104 @@
         'csrfToken' => $csrfToken,
         'fallbackError' => $labels['refund_failed'] ?? 'Refund request failed.',
     ];
+    $encodedConfig = json_encode($jsConfig, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT);
 @endphp
-<div id="paymos-refunds" class="mt-6 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-5 space-y-4">
+<div
+    id="paymos-refunds"
+    wire:key="paymos-refunds-{{ $invoiceId }}"
+    data-paymos-config="{{ $encodedConfig }}"
+    x-data="{
+        cfg: {},
+        busy: false,
+        errorText: '',
+        init() {
+            try {
+                this.cfg = JSON.parse(this.$el.dataset.paymosConfig || '{}');
+            } catch (e) {
+                this.cfg = {};
+            }
+        },
+        csrfToken() {
+            var metas = document.getElementsByTagName('meta');
+            for (var i = 0; i < metas.length; i++) {
+                if (metas[i].getAttribute('name') === 'csrf-token' && metas[i].getAttribute('content')) {
+                    return metas[i].getAttribute('content');
+                }
+            }
+            return this.cfg.csrfToken || '';
+        },
+        postJson(url, payload) {
+            var self = this;
+            return fetch(url, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    'Accept': 'application/json',
+                    'Content-Type': 'application/json',
+                    'X-CSRF-TOKEN': self.csrfToken()
+                },
+                body: JSON.stringify(payload)
+            }).then(function (resp) {
+                return resp.json().catch(function () {
+                    return null;
+                }).then(function (data) {
+                    if (!resp.ok) {
+                        var msg = (data && data.message) ? String(data.message) : (self.cfg.fallbackError || 'Refund request failed.');
+                        if (data && data.reason) {
+                            msg += ' (' + String(data.reason) + ')';
+                        }
+                        return { ok: false, errorText: msg };
+                    }
+                    return { ok: true, data: data };
+                });
+            }).catch(function () {
+                return { ok: false, errorText: self.cfg.fallbackError || 'Refund request failed.' };
+            });
+        },
+        submitRefund(button) {
+            var self = this;
+            var mode = button.getAttribute('data-mode');
+            var token = button.getAttribute('data-token');
+            if (!mode || !token || self.busy) {
+                return;
+            }
+            self.busy = true;
+            self.errorText = '';
+            self.postJson(self.cfg.submitUrl, {
+                invoice_id: self.cfg.invoiceId,
+                mode: mode,
+                request_token: token
+            }).then(function (result) {
+                if (result && result.ok) {
+                    window.location.reload();
+                    return;
+                }
+                self.errorText = (result && result.errorText) ? result.errorText : (self.cfg.fallbackError || 'Refund request failed.');
+                self.busy = false;
+            });
+        },
+        checkRefund(button) {
+            var self = this;
+            var operationId = button.getAttribute('data-operation');
+            if (!operationId || self.busy) {
+                return;
+            }
+            self.busy = true;
+            self.errorText = '';
+            self.postJson(self.cfg.checkUrl, {
+                operation_id: operationId
+            }).then(function (result) {
+                if (result && result.ok) {
+                    window.location.reload();
+                    return;
+                }
+                self.errorText = (result && result.errorText) ? result.errorText : (self.cfg.fallbackError || 'Refund request failed.');
+                self.busy = false;
+            });
+        }
+    }"
+    class="mt-6 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-5 space-y-4"
+>
     <div class="flex items-center justify-between">
         <h3 class="text-base font-semibold">{{ $labels['refund_panel_title'] ?? 'Paymos refunds' }}</h3>
     </div>
@@ -54,7 +150,9 @@
                 <div class="pt-2">
                     <button
                         type="button"
-                        class="paymos-refund-check inline-flex items-center rounded-md border border-gray-300 dark:border-gray-600 px-2.5 py-1 text-xs font-medium hover:bg-gray-50 dark:hover:bg-gray-800"
+                        x-on:click="checkRefund($el)"
+                        x-bind:disabled="busy"
+                        class="paymos-refund-check inline-flex items-center rounded-md border border-gray-300 dark:border-gray-600 px-2.5 py-1 text-xs font-medium hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-50"
                         data-operation="{{ $intent['operation_id'] ?? '' }}"
                     >
                         {{ $labels['refund_button_check'] ?? 'Check status' }}
@@ -87,6 +185,8 @@
                 @if (!empty($tokens[$mode]))
                     <button
                         type="button"
+                        x-on:click="submitRefund($el)"
+                        x-bind:disabled="busy"
                         class="paymos-refund-submit inline-flex items-center rounded-md bg-danger-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-danger-500 disabled:opacity-50"
                         data-mode="{{ $mode }}"
                         data-token="{{ $tokens[$mode] }}"
@@ -98,112 +198,11 @@
         </div>
     @endif
 
-    <div class="paymos-refund-error hidden rounded-md bg-red-50 dark:bg-red-900/20 p-3 text-sm text-red-700 dark:text-red-200" role="alert"></div>
+    <div
+        class="paymos-refund-error rounded-md bg-red-50 dark:bg-red-900/20 p-3 text-sm text-red-700 dark:text-red-200"
+        role="alert"
+        x-show="errorText !== ''"
+        x-text="errorText"
+        style="display: none;"
+    ></div>
 </div>
-<script>
-(function () {
-    var root = document.getElementById('paymos-refunds');
-    if (!root || root.dataset.paymosBound === '1') {
-        return;
-    }
-    root.dataset.paymosBound = '1';
-
-    var cfg = @json($jsConfig);
-    var errorBox = root.querySelector('.paymos-refund-error');
-
-    function csrfToken() {
-        var meta = document.querySelector('meta[name="csrf-token"]');
-        if (meta && meta.getAttribute('content')) {
-            return meta.getAttribute('content');
-        }
-        return cfg.csrfToken || '';
-    }
-
-    function showError(msg) {
-        if (!errorBox) {
-            return;
-        }
-        errorBox.textContent = msg;
-        errorBox.classList.remove('hidden');
-    }
-
-    function clearError() {
-        if (!errorBox) {
-            return;
-        }
-        errorBox.textContent = '';
-        errorBox.classList.add('hidden');
-    }
-
-    function postJson(url, payload) {
-        return fetch(url, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: {
-                'Accept': 'application/json',
-                'Content-Type': 'application/json',
-                'X-CSRF-TOKEN': csrfToken()
-            },
-            body: JSON.stringify(payload)
-        }).then(function (resp) {
-            return resp.json().then(function (data) {
-                if (!resp.ok) {
-                    var msg = (data && data.message) ? String(data.message) : cfg.fallbackError;
-                    if (data && data.reason) {
-                        msg += ' (' + String(data.reason) + ')';
-                    }
-                    return { ok: false, errorText: msg };
-                }
-                return { ok: true, data: data };
-            });
-        }).catch(function () {
-            return { ok: false, errorText: cfg.fallbackError };
-        });
-    }
-
-    root.querySelectorAll('.paymos-refund-submit').forEach(function (button) {
-        button.addEventListener('click', function () {
-            var mode = button.getAttribute('data-mode');
-            var token = button.getAttribute('data-token');
-            if (!mode || !token) {
-                return;
-            }
-            button.disabled = true;
-            clearError();
-            postJson(cfg.submitUrl, {
-                invoice_id: cfg.invoiceId,
-                mode: mode,
-                request_token: token
-            }).then(function (result) {
-                if (result && result.ok) {
-                    window.location.reload();
-                    return;
-                }
-                showError(result && result.errorText ? result.errorText : cfg.fallbackError);
-                button.disabled = false;
-            });
-        });
-    });
-
-    root.querySelectorAll('.paymos-refund-check').forEach(function (button) {
-        button.addEventListener('click', function () {
-            var operationId = button.getAttribute('data-operation');
-            if (!operationId) {
-                return;
-            }
-            button.disabled = true;
-            clearError();
-            postJson(cfg.checkUrl, {
-                operation_id: operationId
-            }).then(function (result) {
-                if (result && result.ok) {
-                    window.location.reload();
-                    return;
-                }
-                showError(result && result.errorText ? result.errorText : cfg.fallbackError);
-                button.disabled = false;
-            });
-        });
-    });
-})();
-</script>

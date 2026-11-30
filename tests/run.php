@@ -96,6 +96,36 @@ namespace App\Classes\Extension {
 namespace App\Models {
     class Gateway
     {
+        public static ?bool $existsOverride = null;
+
+        public static function reset(): void
+        {
+            self::$existsOverride = null;
+        }
+
+        public static function where(string $column, mixed $value): object
+        {
+            return new class($column, $value) {
+                private string $column;
+                private mixed $value;
+                public function __construct(string $column, mixed $value)
+                {
+                    $this->column = $column;
+                    $this->value = $value;
+                }
+                public function exists(): bool
+                {
+                    if (Gateway::$existsOverride !== null) {
+                        return Gateway::$existsOverride;
+                    }
+                    return $this->column === 'extension' && $this->value === 'Paymos';
+                }
+                public function first(): ?object
+                {
+                    return $this->exists() ? (object) ['extension' => 'Paymos'] : null;
+                }
+            };
+        }
     }
 
     class InvoiceItem
@@ -198,6 +228,30 @@ namespace App\Helpers {
     use App\Classes\Extension\Gateway;
     use App\Models\Invoice;
     use App\Models\InvoiceTransaction;
+
+    class NotificationHelper
+    {
+        /** @var list<array{subject: string, body: string}> */
+        public static array $sent = [];
+
+        public static ?\Throwable $throwOnNext = null;
+
+        public static function reset(): void
+        {
+            self::$sent = [];
+            self::$throwOnNext = null;
+        }
+
+        public static function sendSystemEmailNotification(string $subject, string $body): void
+        {
+            if (self::$throwOnNext !== null) {
+                $err = self::$throwOnNext;
+                self::$throwOnNext = null;
+                throw $err;
+            }
+            self::$sent[] = ['subject' => $subject, 'body' => $body];
+        }
+    }
 
     class ExtensionHelper
     {
@@ -355,6 +409,14 @@ namespace Illuminate\Foundation\Http\Middleware {
     class PreventRequestForgery
     {
     }
+
+    class ValidateCsrfToken
+    {
+    }
+
+    class VerifyCsrfToken
+    {
+    }
 }
 
 namespace Illuminate\Support {
@@ -435,9 +497,45 @@ namespace Illuminate\Support\Facades {
         /** @var list<RegisteredRoute> */
         public static array $registered = [];
 
+        /** @var callable|null */
+        public static $matcher = null;
+
+        public static ?bool $hasOverride = null;
+
         public static function reset(): void
         {
             self::$registered = [];
+            self::$matcher = null;
+            self::$hasOverride = null;
+        }
+
+        public static function has(string $name): bool
+        {
+            if (self::$hasOverride !== null) {
+                return self::$hasOverride;
+            }
+            if (self::$registered === []) {
+                return true;
+            }
+            foreach (self::$registered as $r) {
+                if ($r->name === $name) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static function getRoutes(): object
+        {
+            return new class {
+                public function match(\Illuminate\Http\Request $request): ?object
+                {
+                    if (Route::$matcher !== null) {
+                        return (Route::$matcher)($request);
+                    }
+                    return null;
+                }
+            };
         }
 
         /**
@@ -460,6 +558,37 @@ namespace Illuminate\Support\Facades {
             self::$registered[] = $route;
 
             return $route;
+        }
+    }
+
+    class Cache
+    {
+        /** @var array<string, mixed> */
+        public static array $store = [];
+
+        public static function reset(): void
+        {
+            self::$store = [];
+        }
+
+        public static function has(string $key): bool
+        {
+            return array_key_exists($key, self::$store);
+        }
+
+        public static function put(string $key, mixed $value, int $ttl = 0): bool
+        {
+            self::$store[$key] = $value;
+            return true;
+        }
+
+        public static function add(string $key, mixed $value, int $ttl = 0): bool
+        {
+            if (array_key_exists($key, self::$store)) {
+                return false;
+            }
+            self::$store[$key] = $value;
+            return true;
         }
     }
 
@@ -648,6 +777,8 @@ namespace Illuminate\Http {
         private array $inputs;
 
         private ?object $routeObject = null;
+        private ?string $livewirePageUrl = null;
+        public string $requestUri = '/';
 
         /**
          * @param array<string, string|list<string>> $headers
@@ -660,7 +791,8 @@ namespace Illuminate\Http {
             ?string $sessionCsrfToken = null,
             array $inputs = [],
             string $hostUrl = 'https://billing.example.com',
-            ?object $routeObject = null
+            ?object $routeObject = null,
+            ?string $livewirePageUrl = null
         ) {
             $this->content = $content;
             $this->headers = new HeaderBag($headers);
@@ -669,6 +801,19 @@ namespace Illuminate\Http {
             $this->inputs = $inputs;
             $this->hostUrl = $hostUrl;
             $this->routeObject = $routeObject;
+            $this->livewirePageUrl = $livewirePageUrl;
+        }
+
+        public static function create(string $uri, string $method = 'GET'): self
+        {
+            $req = new self();
+            $req->requestUri = $uri;
+            return $req;
+        }
+
+        public function livewireUrl(): ?string
+        {
+            return $this->livewirePageUrl;
         }
 
         public function route(): ?object
@@ -720,6 +865,52 @@ namespace {
     final class PaymosTestGlobalState
     {
         public static ?\Illuminate\Http\Request $currentRequest = null;
+        public static ?string $baseUrl = null;
+        public static ?bool $runningInConsole = null;
+        /** @var list<array{name: string, data: array<string, mixed>}> */
+        public static array $viewCalls = [];
+
+        public static function reset(): void
+        {
+            self::$currentRequest = null;
+            self::$baseUrl = null;
+            self::$runningInConsole = null;
+            self::$viewCalls = [];
+        }
+    }
+
+    if (!function_exists('app')) {
+        function app(): object
+        {
+            return new class {
+                public function runningInConsole(): bool
+                {
+                    return PaymosTestGlobalState::$runningInConsole ?? true;
+                }
+                public function getLocale(): string
+                {
+                    return 'en';
+                }
+            };
+        }
+    }
+
+    if (!function_exists('url')) {
+        function url(?string $path = null): mixed
+        {
+            if ($path === null) {
+                return new class {
+                    public function previous(): string
+                    {
+                        return '';
+                    }
+                };
+            }
+            if (PaymosTestGlobalState::$baseUrl !== null) {
+                return rtrim(PaymosTestGlobalState::$baseUrl, '/') . '/' . ltrim($path, '/');
+            }
+            return $path;
+        }
     }
 
     if (!function_exists('request')) {
@@ -732,6 +923,7 @@ namespace {
     if (!function_exists('view')) {
         function view(string $name, array $data = []): object
         {
+            PaymosTestGlobalState::$viewCalls[] = ['name' => $name, 'data' => $data];
             return new class($name, $data) {
                 private string $name;
                 /** @var array<string, mixed> */
@@ -744,10 +936,13 @@ namespace {
                 public function render(): string
                 {
                     if ($this->name === 'paymos::connect') {
-                        return '<div id="paymos-connect-panel"><button type="button" id="paymos-connect-button">Connect Paymos</button></div>';
+                        $saved = !isset($this->data['gatewaySaved']) || !empty($this->data['gatewaySaved']);
+                        $disabled = $saved ? '' : ' disabled';
+                        $notice = !$saved ? '<div id="paymos-connect-save-first">' . htmlspecialchars((string) ($this->data['labels']['connect_save_first'] ?? ''), ENT_QUOTES, 'UTF-8') . '</div>' : '';
+                        return '<div id="paymos-connect-panel" data-start-url="' . htmlspecialchars((string) ($this->data['startUrl'] ?? ''), ENT_QUOTES, 'UTF-8') . '"><button type="button" id="paymos-connect-button"' . $disabled . '>Connect Paymos</button>' . $notice . '</div>';
                     }
                     $invoiceId = (string) ($this->data['panel']['invoice_id'] ?? $this->data['panel']['payment_key'] ?? '');
-                    return '<div class="paymos-refunds-panel" data-view="' . $this->name . '" data-invoice="' . $invoiceId . '"></div>';
+                    return '<div class="paymos-refunds-panel" data-view="' . $this->name . '" data-invoice="' . $invoiceId . '" data-submit-url="' . htmlspecialchars((string) ($this->data['submitUrl'] ?? ''), ENT_QUOTES, 'UTF-8') . '"></div>';
                 }
             };
         }
@@ -757,6 +952,7 @@ namespace {
 namespace PaymenterPaymosTests {
     use App\Attributes\ExtensionMeta;
     use App\Helpers\ExtensionHelper;
+    use App\Helpers\NotificationHelper;
     use App\Models\Gateway as GatewayModel;
     use App\Models\Invoice;
     use App\Models\InvoiceItem;
@@ -764,8 +960,11 @@ namespace PaymenterPaymosTests {
     use Filament\Forms\Components\Placeholder;
     use Filament\Support\Facades\FilamentView;
     use Illuminate\Foundation\Http\Middleware\PreventRequestForgery;
+    use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
+    use Illuminate\Foundation\Http\Middleware\VerifyCsrfToken;
     use Illuminate\Http\Request;
     use Illuminate\Support\Facades\Auth;
+    use Illuminate\Support\Facades\Cache;
     use Illuminate\Support\Facades\Gate;
     use Illuminate\Support\Facades\Route;
     use Illuminate\Support\Facades\Schedule;
@@ -809,10 +1008,8 @@ namespace PaymenterPaymosTests {
         /** @var array<string, bool> */
         private array $locks = [];
 
-        private bool $inTx = false;
-
-        /** @var array<string, array<string, array<string, mixed>>>|null */
-        private ?array $txSnapshot = null;
+        /** @var list<array<string, array<string, array<string, mixed>>>> */
+        private array $txStack = [];
 
         public function ensureSchema(): void
         {
@@ -882,12 +1079,14 @@ namespace PaymenterPaymosTests {
             ?int $limit = null,
             array $gteWhere = [],
             array $lteWhere = [],
-            array $gtWhere = []
+            array $gtWhere = [],
+            array $notInWhere = [],
+            ?array $keysetDesc = null
         ): array {
             $this->ensureSchema();
             $matches = [];
             foreach ($this->tables[$table] as $row) {
-                if ($this->matchesPredicates($row, $where, [], $lteWhere, $gteWhere, $gtWhere)) {
+                if ($this->matchesPredicates($row, $where, [], $lteWhere, $gteWhere, $gtWhere, $notInWhere, $keysetDesc)) {
                     $matches[] = $row;
                 }
             }
@@ -981,30 +1180,28 @@ namespace PaymenterPaymosTests {
 
         public function inTransaction(): bool
         {
-            return $this->inTx;
+            return $this->txStack !== [];
         }
 
         public function beginTransaction(): void
         {
-            $this->inTx = true;
-            $this->txSnapshot = $this->tables;
+            $this->txStack[] = $this->tables;
         }
 
         public function commit(): bool
         {
-            $this->inTx = false;
-            $this->txSnapshot = null;
+            if ($this->txStack !== []) {
+                array_pop($this->txStack);
+            }
 
             return true;
         }
 
         public function rollBack(): void
         {
-            if ($this->inTx && $this->txSnapshot !== null) {
-                $this->tables = $this->txSnapshot;
+            if ($this->txStack !== []) {
+                $this->tables = array_pop($this->txStack);
             }
-            $this->inTx = false;
-            $this->txSnapshot = null;
         }
 
         public function countRows(string $table): int
@@ -1034,7 +1231,9 @@ namespace PaymenterPaymosTests {
             array $ltWhere,
             array $lteWhere,
             array $gteWhere,
-            array $gtWhere
+            array $gtWhere,
+            array $notInWhere = [],
+            ?array $keysetDesc = null
         ): bool {
             foreach ($where as $col => $val) {
                 $actual = $row[$col] ?? null;
@@ -1063,6 +1262,29 @@ namespace PaymenterPaymosTests {
             }
             foreach ($gtWhere as $col => $val) {
                 if (!isset($row[$col]) || !($row[$col] > $val)) {
+                    return false;
+                }
+            }
+            foreach ($notInWhere as $col => $excluded) {
+                $actual = $row[$col] ?? null;
+                foreach ($excluded as $ex) {
+                    if ($actual !== null && (string) $actual === (string) $ex) {
+                        return false;
+                    }
+                }
+            }
+            if ($keysetDesc !== null) {
+                $c1 = $keysetDesc['columns'][0];
+                $c2 = $keysetDesc['columns'][1];
+                $v1 = $keysetDesc['values'][0];
+                $v2 = $keysetDesc['values'][1];
+                $a1 = $row[$c1] ?? null;
+                $a2 = $row[$c2] ?? null;
+                if ($a1 == $v1) {
+                    if (!(strcmp((string) $a2, (string) $v2) < 0)) {
+                        return false;
+                    }
+                } elseif (!($a1 < $v1)) {
                     return false;
                 }
             }
@@ -1176,7 +1398,7 @@ namespace PaymenterPaymosTests {
                 if (stripos($sql, 'information_schema.tables') !== false || stripos($sql, 'sqlite_master') !== false) {
                     return ['column' => $this->tablesExist ? 5 : 0];
                 }
-                if (stripos($sql, 'GET_LOCK') !== false || stripos($sql, 'IS_USED_LOCK') !== false || stripos($sql, 'pg_try_advisory_lock') !== false) {
+                if (stripos($sql, 'GET_LOCK') !== false || stripos($sql, 'IS_USED_LOCK') !== false || stripos($sql, 'pg_try_advisory_lock') !== false || stripos($sql, 'pg_locks') !== false) {
                     return ['column' => 1];
                 }
                 return ['rowCount' => 1];
@@ -1210,6 +1432,31 @@ namespace PaymenterPaymosTests {
         {
             $this->id = $id;
             $this->role = $role;
+        }
+    }
+
+    /**
+     * Realistic Paymenter v1 User double: User implements hasPermission(), while Role does NOT.
+     */
+    final class PaymenterUserStub
+    {
+        public int $id;
+        public ?object $role;
+
+        /** @var list<string> */
+        private array $permissions;
+
+        /** @param list<string> $permissions */
+        public function __construct(int $id, array $permissions)
+        {
+            $this->id = $id;
+            $this->role = (object) ['name' => 'Admin'];
+            $this->permissions = $permissions;
+        }
+
+        public function hasPermission(string $permission): bool
+        {
+            return in_array('*', $this->permissions, true) || in_array($permission, $this->permissions, true);
         }
     }
 
@@ -1316,13 +1563,17 @@ namespace PaymenterPaymosTests {
     function resetGlobals(): void
     {
         Invoice::resetStore();
+        GatewayModel::reset();
         ExtensionHelper::reset();
+        NotificationHelper::reset();
         Route::reset();
         View::reset();
         FilamentView::reset();
         Schedule::reset();
         Auth::reset();
+        Cache::reset();
         Gate::reset();
+        \PaymosTestGlobalState::reset();
     }
 
     // ── 1. ExtensionMeta, boot(), config() locality & zero-secret getConfig() ─
@@ -1341,13 +1592,15 @@ namespace PaymenterPaymosTests {
         $gateway = makeGateway(['mode' => 'sandbox', 'button_text' => 'Pay crypto'], $db);
         $gateway->boot();
 
-        // Check routes registered: 1 CSRF-exempt webhook + 5 web admin routes (NO plain 'auth' middleware!)
-        assertSame(6, count(Route::$registered), 'routes.php must register webhook + 5 admin routes.');
+        // Check routes registered: 1 CSRF-exempt webhook + 6 web admin routes (including disconnect; NO plain 'auth' middleware!)
+        assertSame(7, count(Route::$registered), 'routes.php must register webhook + 6 admin routes.');
         $webhookRoute = Route::$registered[0];
         assertSame('/extensions/gateways/paymos/webhook', $webhookRoute->uri, 'Canonical CallbackPath must match.');
-        assertTrue(in_array(PreventRequestForgery::class, $webhookRoute->withoutMiddleware, true), 'Webhook must be CSRF-exempt.');
+        assertTrue(in_array(PreventRequestForgery::class, $webhookRoute->withoutMiddleware, true), 'Webhook must exempt Laravel 13 PreventRequestForgery.');
+        assertTrue(in_array(ValidateCsrfToken::class, $webhookRoute->withoutMiddleware, true), 'Webhook must exempt Laravel 11/12 ValidateCsrfToken.');
+        assertTrue(in_array(VerifyCsrfToken::class, $webhookRoute->withoutMiddleware, true), 'Webhook must exempt Laravel 11/12 VerifyCsrfToken.');
 
-        for ($i = 1; $i < 6; $i++) {
+        for ($i = 1; $i < 7; $i++) {
             $r = Route::$registered[$i];
             assertTrue(in_array('web', $r->middleware, true), 'Admin route must use web middleware (CSRF + session): ' . $r->uri);
             assertTrue(!in_array('auth', $r->middleware, true), 'Admin route must NOT rely on plain auth middleware: ' . $r->uri);
@@ -2358,6 +2611,9 @@ namespace PaymenterPaymosTests {
             'created_at' => $now,
         ]);
 
+        // Authorized admin initiating native ExtensionHelper::refund() (fail-closed auth verified separately in Bug #15 test)
+        Auth::$currentUser = new UserStub(1, new RoleStub(['admin.invoices.update']));
+
         // Reject partial amount BEFORE any network call
         $partialThrew = false;
         try {
@@ -2956,7 +3212,7 @@ namespace {
             $all = $this->selectAll($t, $w, $o, 1);
             return $all[0] ?? null;
         }
-        public function selectAll(string $t, array $w, ?string $o = null, ?int $l = null, array $gte = [], array $lte = [], array $gt = []): array {
+        public function selectAll(string $t, array $w, ?string $o = null, ?int $l = null, array $gte = [], array $lte = [], array $gt = [], array $notIn = [], ?array $keysetDesc = null): array {
             $out = [];
             foreach ($this->rows[$t] ?? [] as $r) {
                 $match = true;
@@ -3521,8 +3777,1251 @@ PHP;
         assertSame(Translation::text('connect_https_required', 'en'), $resp['body']['error'] ?? null, 'The refusal must name the HTTPS requirement.');
 
         $blade = (string) file_get_contents(dirname(__DIR__) . '/resources/views/connect.blade.php');
-        $uses = substr_count($blade, 'connectErrorText(err)') - substr_count($blade, 'function connectErrorText(err)');
-        assertSame(2, $uses, 'Both Connect start and poll failures must show the server reason.');
+        assertTrue(!str_contains($blade, '<script'), 'connect.blade.php must use Alpine x-data (no raw <script> tags that break under Livewire morphing).');
+        $uses = substr_count($blade, 'this.connectErrorText(err)') + substr_count($blade, 'self.connectErrorText(err)');
+        assertTrue($uses >= 2, 'Connect start, poll, and disconnect failures must show the server reason.');
+    }
+
+    // ── 12. Real SQLite PDO tests (DDL, single-col upsert, prefix, savepoints, cross-process flock()) ─
+    function testRealSqlitePdoDriverAndCrossProcessFlock(): void
+    {
+        $root = dirname(__DIR__);
+        $sqliteRunner = static function () use ($root): void {
+            $tmpDir = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'paymos_sqlite_test_' . bin2hex(random_bytes(6));
+            mkdir($tmpDir, 0775, true);
+            $dbFile = $tmpDir . DIRECTORY_SEPARATOR . 'paymenter.sqlite';
+            $lockDir = $tmpDir . DIRECTORY_SEPARATOR . 'locks';
+            try {
+                $pdo = new \PDO('sqlite:' . $dbFile);
+                $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+                $driver = new PdoDbDriver($pdo, '', $lockDir);
+
+                // Missing tables inside active tx -> throws RuntimeException
+                $pdo->beginTransaction();
+                $threwMissingInTx = false;
+                try {
+                    $driver->ensureSchema();
+                } catch (\RuntimeException $e) {
+                    $threwMissingInTx = true;
+                }
+                $pdo->rollBack();
+                assertTrue($threwMissingInTx, 'SQLite: missing tables inside active tx must throw.');
+
+                // Real DDL creation outside tx
+                $driver->ensureSchema();
+                // Idempotent re-check inside active tx (0 DDL)
+                $driver2 = new PdoDbDriver($pdo, '', $lockDir);
+                $pdo->beginTransaction();
+                $driver2->ensureSchema();
+                $pdo->commit();
+
+                // CRUD + NOT IN + keysetDesc + atomic NULL predicate (Bugs #21, #22)
+                $snaps = new SnapshotStore($driver, static fn (): int => 1700700000);
+                for ($i = 1; $i <= 5; $i++) {
+                    $snaps->save([
+                        'external_order_id' => 'paymenter_sql_' . $i,
+                        'paymos_invoice_id' => 'inv_sql_' . $i,
+                        'platform_ref' => 'sql_' . $i,
+                        'amount' => '10',
+                        'currency' => 'USD',
+                        'environment' => 'live',
+                        'project_id' => 'prj_sql',
+                        'payment_url' => 'https://checkout.paymos.io/inv_sql_' . $i,
+                        'status' => $i === 3 ? 'paid' : 'awaiting_client',
+                        'created_at' => 1700700000 + $i,
+                        'updated_at' => 1700700000 + $i,
+                    ]);
+                }
+                $page1 = $snaps->findUnpaidRecent(2, 1700700000);
+                assertSame(2, count($page1), 'SQLite findUnpaidRecent must apply SQL LIMIT 2.');
+                assertSame('paymenter_sql_5', $page1[0]['external_order_id'], 'Newest unpaid row first.');
+                assertSame('paymenter_sql_4', $page1[1]['external_order_id'], 'Second newest unpaid row next (paid row #3 excluded in SQL).');
+
+                $page2 = $snaps->findUnpaidRecent(2, 1700700000, [
+                    'created_at' => (int) $page1[1]['created_at'],
+                    'external_order_id' => (string) $page1[1]['external_order_id'],
+                ]);
+                assertSame(2, count($page2), 'SQLite keyset page 2 must return remaining 2 unpaid rows.');
+                assertSame('paymenter_sql_2', $page2[0]['external_order_id'], 'SQLite keyset must skip paid row #3 cleanly.');
+                assertSame('paymenter_sql_1', $page2[1]['external_order_id'], 'SQLite keyset must reach oldest row #1.');
+
+                // Atomic markPaidLateNoted on real SQLite
+                assertSame(true, $snaps->markPaidLateNoted('paymenter_sql_1', 'evt_1'), 'First SQLite markPaidLateNoted returns true.');
+                assertSame(false, $snaps->markPaidLateNoted('paymenter_sql_1', 'evt_2'), 'Second SQLite markPaidLateNoted returns false.');
+
+                // Bug #26: Single-column PK-only upsert must not generate invalid SQL
+                $pdo->exec('CREATE TABLE IF NOT EXISTS tmp_verify (id INTEGER PRIMARY KEY)');
+                // Also test PdoDbDriver::upsert() on a real allowed table with PK-only row via SQLite nullable columns?
+                // paymos_settings requires setting_value NOT NULL, so verify SQL generation for single-column upsert via RecordingPdo too,
+                // and verify full upsert update on real SQLite:
+                $driver->upsert(CredentialStore::TABLE, ['setting_key' => 'k1', 'setting_value' => 'v1', 'updated_at' => 1], 'setting_key');
+                $driver->upsert(CredentialStore::TABLE, ['setting_key' => 'k1', 'setting_value' => 'v2', 'updated_at' => 2], 'setting_key');
+                assertSame('v2', $driver->selectOne(CredentialStore::TABLE, ['setting_key' => 'k1'])['setting_value'], 'SQLite upsert must update.');
+
+                // Bug #26: Table prefix on real SQLite
+                $prefixedDriver = new PdoDbDriver($pdo, 'pmx_', $lockDir);
+                $prefixedDriver->ensureSchema();
+                $prefixedDriver->upsert(CredentialStore::TABLE, ['setting_key' => 'pref_k', 'setting_value' => 'pref_v', 'updated_at' => 10], 'setting_key');
+                assertSame('pref_v', $prefixedDriver->selectOne(CredentialStore::TABLE, ['setting_key' => 'pref_k'])['setting_value'], 'Prefixed table read/write must succeed.');
+                assertSame(null, $driver->selectOne(CredentialStore::TABLE, ['setting_key' => 'pref_k']), 'Unprefixed table must remain isolated from prefixed table.');
+
+                // Bug #17: Savepoint rollback inside outer transaction on real SQLite
+                $driver->beginTransaction();
+                $driver->upsert(CredentialStore::TABLE, ['setting_key' => 'outer_k', 'setting_value' => 'kept', 'updated_at' => 1], 'setting_key');
+                $driver->beginTransaction(); // SAVEPOINT paymos_sp_1
+                $driver->upsert(CredentialStore::TABLE, ['setting_key' => 'inner_k', 'setting_value' => 'rolled_back', 'updated_at' => 2], 'setting_key');
+                $driver->rollBack(); // ROLLBACK TO SAVEPOINT paymos_sp_1
+                assertTrue($driver->inTransaction(), 'Outer SQLite transaction must remain active after savepoint rollback.');
+                $driver->commit();
+                assertSame('kept', $driver->selectOne(CredentialStore::TABLE, ['setting_key' => 'outer_k'])['setting_value'], 'Outer write must persist.');
+                assertSame(null, $driver->selectOne(CredentialStore::TABLE, ['setting_key' => 'inner_k']), 'Rolled-back savepoint write must be undone.');
+
+                // Bug #13: Real cross-process flock() mutual exclusion on SQLite!
+                $lockName = 'paymos-paymenter-invoice:sqlite-cross-proc-999';
+                assertTrue($driver->acquireNamedLock($lockName, 1), 'Parent process acquires SQLite flock.');
+                assertTrue($driver->ownsNamedLock($lockName), 'Parent process owns SQLite flock.');
+
+                $childProbe = <<<'PHP'
+<?php
+declare(strict_types=1);
+$root = $argv[1];
+$dbFile = $argv[2];
+$lockDir = $argv[3];
+$lockName = $argv[4];
+require_once $root . '/src/Autoloader.php';
+\Paymenter\Extensions\Gateways\Paymos\Internal\Autoloader::register();
+$pdo = new \PDO('sqlite:' . $dbFile);
+$drv = new \Paymenter\Extensions\Gateways\Paymos\Internal\PdoDbDriver($pdo, '', $lockDir);
+$got = $drv->acquireNamedLock($lockName, 0);
+if ($got) {
+    $drv->releaseNamedLock($lockName);
+    echo 'ACQUIRED';
+} else {
+    echo 'BLOCKED';
+}
+PHP;
+                $childScript = $tmpDir . DIRECTORY_SEPARATOR . 'child_lock.php';
+                file_put_contents($childScript, $childProbe);
+                $defaultHasSqlite = [];
+                exec(escapeshellarg(PHP_BINARY) . ' -r "echo in_array(\'sqlite\', PDO::getAvailableDrivers(), true) ? \'1\' : \'0\';"', $defaultHasSqlite);
+                $extArg = trim(implode('', $defaultHasSqlite)) === '1' ? '' : ' -d extension=pdo_sqlite';
+                $cmd = escapeshellarg(PHP_BINARY) . $extArg . ' ' . escapeshellarg($childScript)
+                    . ' ' . escapeshellarg($root) . ' ' . escapeshellarg($dbFile)
+                    . ' ' . escapeshellarg($lockDir) . ' ' . escapeshellarg($lockName) . ' 2>&1';
+
+                $out1 = [];
+                $rc1 = 0;
+                exec($cmd, $out1, $rc1);
+                assertSame(0, $rc1, 'Child lock probe 1 failed: ' . implode("\n", $out1));
+                assertSame('BLOCKED', trim(implode('', $out1)), 'Bug #13: Second OS process MUST be blocked while parent holds SQLite flock().');
+
+                $driver->releaseNamedLock($lockName);
+                assertSame(false, $driver->ownsNamedLock($lockName), 'Parent no longer owns lock after release.');
+
+                $out2 = [];
+                $rc2 = 0;
+                exec($cmd, $out2, $rc2);
+                assertSame(0, $rc2, 'Child lock probe 2 failed: ' . implode("\n", $out2));
+                assertSame('ACQUIRED', trim(implode('', $out2)), 'Bug #13: Second OS process MUST acquire lock once parent releases.');
+            } finally {
+                if (isset($pdo)) {
+                    $pdo = null;
+                }
+                if (isset($driver)) {
+                    $driver = null;
+                }
+                if (isset($driver2)) {
+                    $driver2 = null;
+                }
+                if (isset($prefixedDriver)) {
+                    $prefixedDriver = null;
+                }
+                // Best-effort cleanup of temp directory
+                if (is_dir($tmpDir)) {
+                    $it = new \RecursiveIteratorIterator(
+                        new \RecursiveDirectoryIterator($tmpDir, \FilesystemIterator::SKIP_DOTS),
+                        \RecursiveIteratorIterator::CHILD_FIRST
+                    );
+                    foreach ($it as $entry) {
+                        $entry->isDir() ? @rmdir($entry->getPathname()) : @unlink($entry->getPathname());
+                    }
+                    @rmdir($tmpDir);
+                }
+            }
+        };
+
+        if (in_array('sqlite', \PDO::getAvailableDrivers(), true)) {
+            $sqliteRunner();
+            return;
+        }
+
+        // Fallback when invoked directly via `php tests/run.php` without `-d extension=pdo_sqlite`:
+        // re-exec this exact suite inside a child PHP process with pdo_sqlite enabled so real SQLite always runs.
+        $out = [];
+        $rc = 0;
+        $childCmd = escapeshellarg(PHP_BINARY) . ' -d extension=pdo_sqlite ' . escapeshellarg(__FILE__) . ' --only=real_sqlite_pdo_driver_and_cross_process_flock 2>&1';
+        exec($childCmd, $out, $rc);
+        assertSame(0, $rc, 'Real SQLite PDO subprocess failed: ' . implode("\n", $out));
+        assertTrue(str_contains(implode("\n", $out), '[PASS] real_sqlite_pdo_driver_and_cross_process_flock'), 'Real SQLite PDO subprocess must pass.');
+    }
+
+    // ── 13. Bugs #2, #20, #26: PostgreSQL non-negative int4/oid keys, MySQL 64-char lock limit, single-col upsert ─
+    function testPostgresAdvisoryLockKeysAndMysql64CharLimit(): void
+    {
+        // Bug #2: Verify 250 lock names (including >=100 where raw bit 31 was set) ALWAYS yield non-negative 31-bit keys
+        $hadHighBitRaw = 0;
+        for ($i = 0; $i < 250; $i++) {
+            $name = 'paymos-paymenter-invoice:' . $i;
+            $rawParts = unpack('N2', substr(hash('sha256', $name, true), 0, 8));
+            if (((int) $rawParts[1]) >= 0x80000000 || ((int) $rawParts[2]) >= 0x80000000) {
+                $hadHighBitRaw++;
+            }
+            [$k1, $k2] = PdoDbDriver::pgAdvisoryKeys($name);
+            assertTrue($k1 >= 0 && $k1 <= 0x7fffffff, "Bug #2: pgAdvisoryKeys k1 must be non-negative 31-bit int for {$name}, got {$k1}.");
+            assertTrue($k2 >= 0 && $k2 <= 0x7fffffff, "Bug #2: pgAdvisoryKeys k2 must be non-negative 31-bit int for {$name}, got {$k2}.");
+        }
+        assertTrue($hadHighBitRaw > 100, 'Sanity check: >100 of 250 keys had raw high bit set (would have crashed Postgres oid before fix).');
+
+        // Verify PostgreSQL ownsNamedLock SQL checks objsubid = 2, current_database(), and passes non-negative ints
+        $pgPdo = new RecordingPdo('pgsql', true, false);
+        $pgDriver = new PdoDbDriver($pgPdo);
+        $problematicName = 'paymos-paymenter-invoice:1';
+        assertTrue($pgDriver->acquireNamedLock($problematicName, 1), 'PgSQL acquireNamedLock succeeds.');
+        assertTrue($pgDriver->ownsNamedLock($problematicName), 'PgSQL ownsNamedLock succeeds.');
+        $pgDriver->releaseNamedLock($problematicName);
+
+        $ownsCall = null;
+        foreach ($pgPdo->preparedCalls as $call) {
+            if (str_contains($call['sql'], 'pg_locks')) {
+                $ownsCall = $call;
+            }
+        }
+        assertTrue(is_array($ownsCall), 'PgSQL ownsNamedLock must query pg_locks.');
+        assertTrue(str_contains($ownsCall['sql'], 'objsubid = 2'), 'Bug #2: pg_locks query must filter objsubid = 2.');
+        assertTrue(str_contains($ownsCall['sql'], 'current_database()'), 'Bug #2: pg_locks query must filter current_database().');
+        assertTrue($ownsCall['params'][0] >= 0 && $ownsCall['params'][1] >= 0, 'Bug #2: pg_locks classid/objid params must be non-negative.');
+
+        // Bug #20: MySQL GET_LOCK / IS_USED_LOCK / RELEASE_LOCK enforce <= 64-char limit
+        $longName = 'paymos-paymenter-invoice:' . str_repeat('a', 64); // 89 chars (> 64!)
+        $mysqlPdo = new RecordingPdo('mysql', true, false);
+        $mysqlDriver = new PdoDbDriver($mysqlPdo);
+        assertTrue($mysqlDriver->acquireNamedLock($longName, 5), 'MySQL acquireNamedLock with 89-char name succeeds.');
+        assertTrue($mysqlDriver->ownsNamedLock($longName), 'MySQL ownsNamedLock with 89-char name succeeds.');
+        $mysqlDriver->releaseNamedLock($longName);
+
+        $seenLockNames = [];
+        foreach ($mysqlPdo->preparedCalls as $call) {
+            if (str_contains($call['sql'], 'GET_LOCK') || str_contains($call['sql'], 'IS_USED_LOCK') || str_contains($call['sql'], 'RELEASE_LOCK')) {
+                $arg = (string) ($call['params'][0] ?? '');
+                assertTrue(strlen($arg) <= 64, 'Bug #20: MySQL lock name must never exceed 64 chars, got ' . strlen($arg));
+                $seenLockNames[] = $arg;
+            }
+        }
+        assertSame(3, count($seenLockNames), 'All 3 MySQL lock statements must execute.');
+        assertSame($seenLockNames[0], $seenLockNames[1], 'acquireNamedLock and ownsNamedLock must use identical normalized lock name.');
+        assertSame($seenLockNames[0], $seenLockNames[2], 'acquireNamedLock and releaseNamedLock must use identical normalized lock name.');
+
+        // Bug #26: Single-column (PK-only) upsert falls back to INSERT IGNORE / ON CONFLICT DO NOTHING (never invalid SQL!)
+        $singleColPdo = new RecordingPdo('mysql', true, false);
+        $singleColDriver = new PdoDbDriver($singleColPdo, 'pfx_');
+        $singleColDriver->upsert(CredentialStore::TABLE, ['setting_key' => 'only_pk'], 'setting_key');
+        $lastSql = $singleColPdo->preparedCalls[count($singleColPdo->preparedCalls) - 1]['sql'] ?? '';
+        assertTrue(str_contains($lastSql, 'INSERT IGNORE INTO pfx_paymos_settings'), 'Bug #26: Single-column MySQL upsert must fall back to INSERT IGNORE with prefix.');
+        assertTrue(!str_contains($lastSql, 'ON DUPLICATE KEY UPDATE'), 'Bug #26: Single-column upsert must NEVER emit empty ON DUPLICATE KEY UPDATE.');
+    }
+
+    // ── 14. Bug #1: Cancelled & Draft Paymenter invoices MUST NEVER be reopened or provisioned ─
+    function testBug01CancelledAndDraftInvoicesNeverReopened(): void
+    {
+        resetGlobals();
+        $now = 1700800000;
+        $clock = static function () use (&$now): int { return $now; };
+        $db = new InMemoryDbDriver();
+
+        // Case 1: Paymenter v1.5.9 cancelled invoice (positive remaining == total)
+        $invCancelledV15 = new Invoice(801, '45.00', 'USD', 'cancelled', 12);
+        $invCancelledV15->remaining = '45.00';
+        Invoice::put($invCancelledV15);
+
+        // Case 2: Paymenter master cancelled invoice (remaining == 0 due to credit note)
+        $invCancelledMaster = new Invoice(802, '45.00', 'USD', 'cancelled', 12);
+        $invCancelledMaster->remaining = '0';
+        Invoice::put($invCancelledMaster);
+
+        // Case 3: Draft invoice (positive remaining == total)
+        $invDraft = new Invoice(803, '45.00', 'USD', 'draft', 12);
+        $invDraft->remaining = '45.00';
+        Invoice::put($invDraft);
+
+        $api801 = auditInvoiceApi('801', 'inv_b1_801', '45', 'paid');
+        $api802 = auditInvoiceApi('802', 'inv_b1_802', '45', 'paid');
+        $api803 = auditInvoiceApi('803', 'inv_b1_803', '45', 'paid');
+        $transport = new MockTransport([jsonResponse(200, $api801), jsonResponse(200, $api802), jsonResponse(200, $api803)]);
+        $gateway = makeGateway(['mode' => 'live'], $db, $transport, $clock);
+        $notified = [];
+        $gateway->setAdminNotifier(static function (string $ref, string $note) use (&$notified): void {
+            $notified[] = [$ref, $note];
+        });
+
+        foreach ([['801', 'inv_b1_801'], ['802', 'inv_b1_802'], ['803', 'inv_b1_803']] as [$ref, $pid]) {
+            $gateway->getSnapshotStore()->save(auditSnapshot($ref, $pid, '45', $now));
+        }
+
+        foreach ([
+            ['evt_b1_801', $api801, $invCancelledV15, 'cancelled', 'paymenter_801_0', '0xaudit_801'],
+            ['evt_b1_802', $api802, $invCancelledMaster, 'cancelled', 'paymenter_802_0', '0xaudit_802'],
+            ['evt_b1_803', $api803, $invDraft, 'draft', 'paymenter_803_0', '0xaudit_803'],
+        ] as [$evtId, $apiData, $invObj, $expectedStatus, $extId, $expectedTx]) {
+            $resp = $gateway->webhook(auditSignedRequest($evtId, 'invoice.paid', $apiData, $now));
+            assertSame(200, $resp['status'], "Bug #1: {$evtId} must return HTTP 200 (no retry loop).");
+            assertSame('invoice_not_payable', $resp['body']['reason'] ?? null, "Bug #1: {$evtId} must report invoice_not_payable.");
+            assertSame($expectedStatus, $invObj->status, "Bug #1: {$evtId} must NEVER reopen or mark {$expectedStatus} invoice paid.");
+            $snap = $gateway->getSnapshotStore()->findByExternalOrderId($extId);
+            assertSame('paid', $snap['status'], "Bug #1: {$evtId} must persist completed snapshot for refunds.");
+            assertSame($expectedTx, $snap['transaction_id'], "Bug #1: {$evtId} must persist transaction_id for refunds.");
+        }
+
+        assertSame(0, count(ExtensionHelper::$payments), 'Bug #1: ExtensionHelper::addPayment() must NEVER run for cancelled/draft invoices.');
+        assertSame(3, count($notified), 'Bug #1: Admin must receive manual-review notifications for all 3 unpayable invoice payments.');
+    }
+
+    // ── 15. Bug #3: 409 Conflict preserves STATUS_CREATING & persisted products[] replay ─
+    function testBug03Conflict409PreservesCreatingIntentAndProductsReplay(): void
+    {
+        resetGlobals();
+        $now = 1700810000;
+        $clock = static function () use (&$now): int { return $now; };
+        $db = new InMemoryDbDriver();
+
+        // Step 1: Initial create drops response (network error), leaving STATUS_CREATING with persisted products[]
+        $dropTransport = new class implements TransportInterface {
+            public int $calls = 0;
+            /** @var list<array<string, mixed>> */
+            public array $bodies = [];
+            public function request($method, $url, array $headers, $body, $timeoutSeconds): HttpResponse
+            {
+                $this->calls++;
+                $this->bodies[] = json_decode((string) $body, true) ?: [];
+                if ($this->calls === 1) {
+                    throw new \RuntimeException('Paymos HTTP error: Connection reset by peer');
+                }
+                if ($this->calls === 2) {
+                    return jsonResponse(409, [
+                        'type' => 'https://paymos.io/docs/errors/codes#idempotency_conflict',
+                        'title' => 'Conflict',
+                        'status' => 409,
+                        'detail' => 'Idempotency conflict.',
+                        'code' => 'idempotency_conflict',
+                    ], ['content-type' => 'application/problem+json']);
+                }
+                return jsonResponse(201, [
+                    'invoice_id' => 'inv_b3_recovered',
+                    'payment_url' => 'https://checkout.paymos.io/inv_b3_recovered',
+                    'status' => 'awaiting_client',
+                    'expires_at' => 1700811800,
+                ]);
+            }
+        };
+
+        $gateway = makeGateway(['mode' => 'live'], $db, $dropTransport, $clock);
+        $inv = new Invoice(810, '50.00', 'USD', 'pending', 77, null, [
+            new InvoiceItem('Original Plan', '50.00', 1),
+        ]);
+
+        // Attempt 1: network drop leaves STATUS_CREATING (caught cleanly by Bug #11!)
+        $html1 = $gateway->pay($inv, '50.00');
+        assertTrue($html1 instanceof \Illuminate\Support\HtmlString, 'Dropped HTTP must return buyer-safe HTML.');
+        $snapAfterDrop = $gateway->getSnapshotStore()->findByExternalOrderId('paymenter_810_0');
+        assertSame('creating', $snapAfterDrop['status'], 'Intent stays in STATUS_CREATING after dropped response.');
+
+        // Now modify invoice items BEFORE retry!
+        $inv->items = [new InvoiceItem('Edited Plan Name', '50.00', 1)];
+
+        // Attempt 2: Paymos returns 409 idempotency_conflict -> MUST NOT mark create_failed and MUST replay ORIGINAL products!
+        $html2 = $gateway->pay($inv, '50.00');
+        assertTrue($html2 instanceof \Illuminate\Support\HtmlString, '409 returns buyer-safe HTML.');
+        assertSame('paymenter_810_0', $dropTransport->bodies[1]['external_order_id'], 'Replay must keep exact external_order_id.');
+        assertSame('Original Plan', $dropTransport->bodies[1]['products'][0]['title'] ?? null, 'Bug #3: Replay MUST send originally persisted products[], not modified items.');
+
+        $snapAfter409 = $gateway->getSnapshotStore()->findByExternalOrderId('paymenter_810_0');
+        assertSame('creating', $snapAfter409['status'], 'Bug #3: 409 idempotency_conflict MUST NOT mark STATUS_CREATING as create_failed.');
+
+        // Attempt 3: Recovery succeeds on the SAME external_order_id (no duplicate paymenter_810_1 minted!)
+        $url3 = $gateway->pay($inv, '50.00');
+        assertSame('https://checkout.paymos.io/inv_b3_recovered', $url3, 'Recovery succeeds without minting a duplicate.');
+        assertSame('paymenter_810_0', $dropTransport->bodies[2]['external_order_id'], 'Bug #3: Still paymenter_810_0, ZERO duplicate live invoices.');
+        assertSame(null, $gateway->getSnapshotStore()->findByExternalOrderId('paymenter_810_1'), 'No duplicate renewal attempt may exist.');
+    }
+
+    // ── 16. Bug #4: Verified tx_hash priority, snapshot non-downgrade, and per-invoice locking ─
+    function testBug04PerInvoiceLockingVerifiedTxHashAndNoDowngrade(): void
+    {
+        resetGlobals();
+        $now = 1700820000;
+        $clock = static function () use (&$now): int { return $now; };
+        $db = new InMemoryDbDriver();
+
+        $inv = new Invoice(820, '35.00', 'USD', 'pending', 42);
+        Invoice::put($inv);
+
+        // Webhook omits payment.transfers, while reverse-verify GET returns confirmed tx_hash
+        $webhookData = [
+            'invoice_id' => 'inv_b4_820',
+            'project_id' => 'prj_paymenter_live_001',
+            'status' => 'paid',
+            'is_test' => false,
+            'order' => ['external_id' => 'paymenter_820_0', 'amount' => '35', 'currency' => 'USD'],
+        ];
+        $verifiedApiData = array_merge($webhookData, [
+            'payment' => ['transfers' => [['status' => 'confirmed', 'tx_hash' => '0xverified_tx_820']]],
+        ]);
+        $transport = new MockTransport([jsonResponse(200, $verifiedApiData)]);
+        $gateway = makeGateway(['mode' => 'live'], $db, $transport, $clock);
+        $gateway->getSnapshotStore()->save(auditSnapshot('820', 'inv_b4_820', '35', $now));
+
+        // Lock contention test: while another worker holds paymos-paymenter-order:820, webhook returns 409 & releases event!
+        assertTrue($db->acquireNamedLock('paymos-paymenter-order:820', 0), 'Simulate competing worker holding invoice lock.');
+        $reqBusy = auditSignedRequest('evt_b4_busy', 'invoice.paid', $webhookData, $now);
+        $transportBusy = new MockTransport([jsonResponse(200, $verifiedApiData)]);
+        $gwBusy = makeGateway(['mode' => 'live'], $db, $transportBusy, $clock);
+        $busyResp = $gwBusy->webhook($reqBusy);
+        assertSame(409, $busyResp['status'], 'Bug #4: Locked invoice webhook must return 409 event_in_progress.');
+        assertSame(false, (new PdoEventStore($db, $clock))->isCommitted('evt_b4_busy'), 'Bug #4: 409 lock contention must release event reservation.');
+        $db->releaseNamedLock('paymos-paymenter-order:820');
+
+        // Normal webhook succeeds and uses verified GET's tx_hash (NOT fallback inv_b4_820)
+        $okResp = $gateway->webhook(auditSignedRequest('evt_b4_paid', 'invoice.paid', $webhookData, $now));
+        assertSame(200, $okResp['status'], 'Webhook succeeds once lock is free.');
+        assertSame('0xverified_tx_820', ExtensionHelper::$payments[0]['transaction_id'], 'Bug #4: Must prefer confirmed tx_hash from reverse-verified invoice.');
+
+        // Non-downgrade guard: late confirming / awaiting_payment calls must NEVER overwrite paid snapshot!
+        $snaps = $gateway->getSnapshotStore();
+        $snaps->updateStatusByExternalOrderId('paymenter_820_0', 'confirming');
+        assertSame('paid', $snaps->findByExternalOrderId('paymenter_820_0')['status'], 'Bug #4: updateStatusByExternalOrderId must refuse downgrade from paid to confirming.');
+        $snaps->updateStatus('inv_b4_820', 'awaiting_payment');
+        assertSame('paid', $snaps->findByExternalOrderId('paymenter_820_0')['status'], 'Bug #4: updateStatus must refuse downgrade from paid to awaiting_payment.');
+        $snaps->save(array_merge($snaps->findByExternalOrderId('paymenter_820_0'), ['status' => 'created']));
+        assertSame('paid', $snaps->findByExternalOrderId('paymenter_820_0')['status'], 'Bug #4: save() must refuse downgrade from paid to created.');
+        assertSame(1, count($snaps->findPaidByPlatformRef('820')), 'Paid snapshot remains visible to refunds.');
+    }
+
+    // ── 17. Bugs #5 & #12: Zero remaining / non-pending reject + Paymenter v1.5.9 float drift ─
+    function testBug05And12ZeroRemainingNonPendingAndFloatDrift(): void
+    {
+        resetGlobals();
+        $now = 1700830000;
+        $clock = static function () use (&$now): int { return $now; };
+        $db = new InMemoryDbDriver();
+        $transport = new MockTransport([
+            jsonResponse(201, ['invoice_id' => 'inv_drift_1', 'payment_url' => 'https://checkout.paymos.io/inv_drift_1', 'status' => 'awaiting_client']),
+            jsonResponse(201, ['invoice_id' => 'inv_drift_2', 'payment_url' => 'https://checkout.paymos.io/inv_drift_2', 'status' => 'awaiting_client']),
+        ]);
+        $gateway = makeGateway(['mode' => 'live'], $db, $transport, $clock);
+
+        // Bug #5: $invoice->remaining === 0 with positive $invoice->total must NEVER fall through and charge full total!
+        foreach ([0, 0.0, '0', '0.00', 100.00 - 100.00, 1.0E-5] as $zeroRemaining) {
+            $invZero = new Invoice(830, '99.00', 'USD', 'pending', 10);
+            $invZero->remaining = $zeroRemaining;
+            $res = $gateway->pay($invZero, $zeroRemaining);
+            assertTrue($res instanceof \Illuminate\Support\HtmlString, 'Bug #5: Zero remaining must return error HTML, never a checkout URL.');
+        }
+
+        // Bug #5: Non-pending invoices (paid, cancelled, draft) must be rejected with 0 HTTP calls!
+        foreach (['paid', 'cancelled', 'draft'] as $nonPendingStatus) {
+            $invNonPending = new Invoice(831, '99.00', 'USD', $nonPendingStatus, 10);
+            $invNonPending->remaining = '99.00';
+            $res = $gateway->pay($invNonPending, '99.00');
+            assertTrue($res instanceof \Illuminate\Support\HtmlString, "Bug #5: {$nonPendingStatus} invoice must return error HTML.");
+        }
+        assertSame(0, count($transport->requests()), 'Bug #5: Zero HTTP calls allowed for zero-remaining or non-pending invoices.');
+
+        // Bug #12: Paymenter v1.5.9 PHP float subtraction drift (100.10 - 100.00 = 0.099999999999994; 1000.10 - 1000.00 = 0.10000000000002)
+        $invDrift1 = new Invoice(832, 100.10, 'USD', 'pending', 10);
+        $invDrift1->remaining = 100.10 - 100.00;
+        $url1 = $gateway->pay($invDrift1, $invDrift1->remaining);
+        assertSame('https://checkout.paymos.io/inv_drift_1', $url1, 'Bug #12: Float drift 100.10 - 100.00 must produce clean checkout.');
+        $body1 = json_decode((string) $transport->requests()[0]['body'], true);
+        assertSame('0.1', $body1['amount'], 'Bug #12: 100.10 - 100.00 must normalize to "0.1", not 0.099999999999994.');
+
+        $invDrift2 = new Invoice(833, 1000.10, 'USD', 'pending', 10);
+        $invDrift2->remaining = 1000.10 - 1000.00;
+        $url2 = $gateway->pay($invDrift2, $invDrift2->remaining);
+        assertSame('https://checkout.paymos.io/inv_drift_2', $url2, 'Bug #12: Float drift 1000.10 - 1000.00 must produce clean checkout.');
+        $body2 = json_decode((string) $transport->requests()[1]['body'], true);
+        assertSame('0.1', $body2['amount'], 'Bug #12: 1000.10 - 1000.00 must normalize to "0.1", not 0.10000000000002.');
+    }
+
+    // ── 18. Bugs #7, #8, #24: CreateGateway fresh install, subdir URLs, Blade/Alpine, Livewire update, slow_down & poll reason ─
+    function testBug07_08_24CreateGatewaySubdirBladeLivewireAndSlowDown(): void
+    {
+        resetGlobals();
+        $now = 1700840000;
+        $clock = static function () use (&$now): int { return $now; };
+        $db = new InMemoryDbDriver();
+
+        // Bug #7: Fresh install (/admin/gateways/create): Gateway NOT saved yet, View namespace NOT booted yet
+        GatewayModel::$existsOverride = false;
+        Route::$hasOverride = false;
+        \PaymosTestGlobalState::$baseUrl = 'https://example.com/billing';
+        $freshGw = makeGateway(['mode' => 'sandbox'], $db, new MockTransport([]), $clock, false);
+        $cfgFields = $freshGw->getConfig();
+        assertTrue(isset(View::$namespaces['paymos']), 'Bug #7: getConfig() must register paymos view namespace even before boot().');
+        $connectHtml = (string) $cfgFields[0]['label'];
+        assertTrue(str_contains($connectHtml, 'paymos-connect-save-first'), 'Bug #7: Unsaved gateway must show save-first guidance.');
+        assertTrue(str_contains($connectHtml, 'https://example.com/billing/extensions/gateways/paymos/admin/connect/start'), 'Bug #7: Connect startUrl must preserve subdirectory APP_URL.');
+
+        // Verify both Blade templates execute their @php blocks cleanly, use Alpine x-data, ZERO <script>, and RFC 8628 slow_down
+        foreach (['connect.blade.php', 'refunds-panel.blade.php'] as $tplName) {
+            $tpl = (string) file_get_contents(dirname(__DIR__) . '/resources/views/' . $tplName);
+            assertTrue(!str_contains($tpl, '<script'), "Bug #7: {$tplName} must NOT contain raw <script> tags (breaks Livewire morphing/SPA).");
+            assertTrue(str_contains($tpl, 'x-data='), "Bug #7: {$tplName} must use Alpine x-data.");
+            assertTrue(str_contains($tpl, 'x-on:click='), "Bug #7: {$tplName} must use Alpine x-on:click.");
+            assertTrue(str_contains($tpl, 'data-paymos-config='), "Bug #7: {$tplName} must pass JSON safely via data-paymos-config attribute.");
+
+            // Actually execute the @php ... @endphp block in PHP to verify runtime safety and valid JSON config!
+            assertTrue(preg_match('/@php\b(.*?)@endphp/s', $tpl, $m) === 1, "{$tplName} must contain a @php block.");
+            $execClosure = static function (string $code, array $vars): array {
+                extract($vars, EXTR_SKIP);
+                eval($code);
+                return get_defined_vars();
+            };
+            if ($tplName === 'connect.blade.php') {
+                $outVars = $execClosure($m[1], [
+                    'connected' => true,
+                    'gatewaySaved' => false,
+                    'labels' => Translation::all('tr'), // Turkish quotes test escaping safety!
+                    'webhookUrl' => 'https://example.com/billing/extensions/gateways/paymos/webhook',
+                    'startUrl' => 'https://example.com/billing/extensions/gateways/paymos/admin/connect/start',
+                    'pollUrl' => 'https://example.com/billing/extensions/gateways/paymos/admin/connect/poll',
+                    'disconnectUrl' => 'https://example.com/billing/extensions/gateways/paymos/admin/connect/disconnect',
+                    'csrfToken' => 'csrf_123',
+                ]);
+                $decodedCfg = json_decode((string) ($outVars['encodedConfig'] ?? ''), true);
+                assertTrue(is_array($decodedCfg), 'connect.blade.php @php block must emit valid JSON config.');
+                assertSame('https://example.com/billing/extensions/gateways/paymos/admin/connect/start', $decodedCfg['startUrl'] ?? null, 'connect.blade.php must preserve subdir startUrl.');
+                assertSame(false, $decodedCfg['gatewaySaved'] ?? null, 'connect.blade.php must propagate gatewaySaved=false.');
+            } else {
+                $outVars = $execClosure($m[1], [
+                    'panel' => [
+                        'invoice_id' => '840',
+                        'labels' => Translation::all('de'),
+                        'intents' => [],
+                        'external' => [],
+                        'available_modes' => ['full'],
+                        'tokens' => ['full' => RefundIntentStore::uuid()],
+                        'reconnect_required' => false,
+                    ],
+                    'submitUrl' => 'https://example.com/billing/extensions/gateways/paymos/admin/refunds/submit',
+                    'checkUrl' => 'https://example.com/billing/extensions/gateways/paymos/admin/refunds/check',
+                    'csrfToken' => 'csrf_456',
+                ]);
+                $decodedCfg = json_decode((string) ($outVars['encodedConfig'] ?? ''), true);
+                assertTrue(is_array($decodedCfg), 'refunds-panel.blade.php @php block must emit valid JSON config.');
+                assertSame('https://example.com/billing/extensions/gateways/paymos/admin/refunds/submit', $decodedCfg['submitUrl'] ?? null, 'refunds-panel.blade.php must preserve subdir submitUrl.');
+            }
+        }
+        $connectBlade = (string) file_get_contents(dirname(__DIR__) . '/resources/views/connect.blade.php');
+        assertTrue(str_contains($connectBlade, 'intervalMs += 5000'), 'Bug #24: connect.blade.php must permanently increase intervalMs += 5000 on slow_down (RFC 8628).');
+
+        // Bug #8: Filament refunds panel survives Livewire POST /paymenter/update (route name = paymenter.livewire.update)
+        GatewayModel::$existsOverride = true;
+        Route::$hasOverride = true;
+        $inv840 = new Invoice(840, '30.00', 'USD', 'paid', 10);
+        $inv840->remaining = '0';
+        $inv840->transactions = [new InvoiceTransaction(1, 840, '0xtx_840', '30.00')];
+        Invoice::put($inv840);
+        $gw = makeGateway(['mode' => 'live'], $db, new MockTransport([]), $clock);
+        $row840 = auditSnapshot('840', 'inv_lw_840', '30', $now, 'paid');
+        $row840['transaction_id'] = '0xtx_840';
+        $gw->getSnapshotStore()->save($row840);
+        FilamentView::reset();
+        $gw->boot();
+        $hookFn = FilamentView::$hooks[1]['hook'];
+        $adminUser = new PaymenterUserStub(1, ['admin.invoices.update']);
+
+        $makeRoute = static function (?string $name, mixed $record, string $action = ''): object {
+            return new class($name, $record, $action) {
+                private ?string $name;
+                private mixed $record;
+                private string $action;
+                public function __construct(?string $name, mixed $record, string $action) {
+                    $this->name = $name; $this->record = $record; $this->action = $action;
+                }
+                public function getName(): ?string { return $this->name; }
+                public function getActionName(): string { return $this->action; }
+                public function parameter(string $key): mixed { return $key === 'record' ? $this->record : null; }
+            };
+        };
+
+        Route::$matcher = static function (Request $req) use ($makeRoute): ?object {
+            if (str_contains($req->requestUri, '/admin/invoices/840/edit')) {
+                return $makeRoute('filament.admin.resources.invoices.edit', '840', 'App\\Admin\\Resources\\InvoiceResource\\Pages\\EditInvoice');
+            }
+            if (str_contains($req->requestUri, '/admin/users/840/edit')) {
+                return $makeRoute('filament.admin.resources.users.edit', '840', 'App\\Admin\\Resources\\UserResource\\Pages\\EditUser');
+            }
+            return null;
+        };
+
+        // Livewire update from EditInvoice #840 MUST render panel with subdirectory submitUrl!
+        $lwInvoiceReq = new Request(
+            '',
+            ['X-Livewire' => 'true'],
+            $adminUser,
+            'tok',
+            [],
+            'https://example.com',
+            $makeRoute('paymenter.livewire.update', null, ''),
+            'https://example.com/billing/admin/invoices/840/edit'
+        );
+        \PaymosTestGlobalState::$currentRequest = $lwInvoiceReq;
+        $lwRendered = (string) $hookFn();
+        assertTrue(str_contains($lwRendered, 'paymos-refunds-panel'), 'Bug #8: Refunds panel must survive Livewire POST /paymenter/update on EditInvoice.');
+        assertTrue(str_contains($lwRendered, 'https://example.com/billing/extensions/gateways/paymos/admin/refunds/submit'), 'Bug #7: Refund submitUrl must preserve subdirectory APP_URL.');
+
+        // Livewire update from EditUser #840 MUST still return ''!
+        $lwUserReq = new Request(
+            '',
+            ['X-Livewire' => 'true'],
+            $adminUser,
+            'tok',
+            [],
+            'https://example.com',
+            $makeRoute('paymenter.livewire.update', null, ''),
+            'https://example.com/billing/admin/users/840/edit'
+        );
+        \PaymosTestGlobalState::$currentRequest = $lwUserReq;
+        assertSame('', (string) $hookFn(), 'Bug #8 / R4: Livewire update from EditUser MUST NOT render Invoice #840 refunds panel.');
+
+        // Livewire snapshot fallback (when Route::getRoutes()->match() returns null)
+        Route::$matcher = null;
+        $lwSnapBody = json_encode([
+            'components' => [
+                ['snapshot' => json_encode(['memo' => ['name' => 'app.admin.resources.invoice-resource.pages.edit-invoice', 'path' => 'admin/invoices/840/edit']])],
+            ],
+        ]);
+        \PaymosTestGlobalState::$currentRequest = new Request(
+            (string) $lwSnapBody,
+            ['X-Livewire' => 'true'],
+            $adminUser,
+            'tok',
+            [],
+            'https://example.com',
+            $makeRoute('paymenter.livewire.update', null, '')
+        );
+        assertTrue(str_contains((string) $hookFn(), 'paymos-refunds-panel'), 'Bug #8: Livewire snapshot fallback must keep refunds panel visible.');
+
+        // Bug #24: connectPoll() surfaces actionable server error description (e.g. max 10 webhook endpoints)
+        $pollErrTransport = new MockTransport([
+            jsonResponse(200, [
+                'device_code' => 'dc_limit',
+                'user_code' => 'LIMT-0001',
+                'verification_uri_complete' => 'https://app.paymos.io/connect/approve?code=LIMT-0001',
+                'expires_in' => 600,
+                'interval' => 5,
+            ]),
+            jsonResponse(400, [
+                'error' => 'webhook_limit_reached',
+                'error_description' => 'Maximum 10 webhook endpoints per environment reached.',
+            ]),
+        ]);
+        $pollDb = new InMemoryDbDriver();
+        $pollGw = makeGateway(['mode' => 'sandbox'], $pollDb, $pollErrTransport, $clock, false);
+        $gwAdmin = new PaymenterUserStub(2, ['admin.gateways.update']);
+        assertSame(200, $pollGw->connectStart(new Request('{}', ['X-CSRF-TOKEN' => 't'], $gwAdmin, 't'))['status'], 'Start succeeds.');
+        $pollErr = $pollGw->connectPoll(new Request('{}', ['X-CSRF-TOKEN' => 't'], $gwAdmin, 't'));
+        assertSame(400, $pollErr['status'], 'Bug #24: Poll failure returns 400.');
+        assertSame(
+            'Maximum 10 webhook endpoints per environment reached.',
+            $pollErr['body']['error'] ?? null,
+            'Bug #24: connectPoll() must surface actionable server error description.'
+        );
+    }
+
+    // ── 19. Bug #9: Full refund of CMSP-11 (paid another way) & cancelled late-paid invoice ─
+    function testBug09Cmsp11AndCancelledUnrecordedRefundProjection(): void
+    {
+        resetGlobals();
+        $now = 1700850000;
+        $clock = static function () use (&$now): int { return $now; };
+        $db = new InMemoryDbDriver();
+        $admin = new PaymenterUserStub(1, ['admin.invoices.update']);
+
+        // Invoice #901: Paid via Stripe (InvoiceTransaction has Stripe's tx_id, NOT Paymos's 0xpaymos_901!)
+        $inv901 = new Invoice(901, '60.00', 'USD', 'paid', 42);
+        $inv901->remaining = '0';
+        $inv901->transactions = [new InvoiceTransaction(1, 901, 'ch_stripe_901', '60.00')];
+        Invoice::put($inv901);
+
+        // Invoice #902: Cancelled invoice that received a late Paymos payment (Bug #1 -> invoice_not_payable, 0 InvoiceTransactions)
+        $inv902 = new Invoice(902, '40.00', 'USD', 'cancelled', 42);
+        $inv902->remaining = '40.00';
+        Invoice::put($inv902);
+
+        $refundTransport = new class implements TransportInterface {
+            /** @var array<string, string> */
+            private array $extByInv = [];
+            public function request($method, $url, array $headers, $body, $timeoutSeconds): HttpResponse
+            {
+                $path = (string) parse_url($url, PHP_URL_PATH);
+                if ($method === 'POST' && $path === '/v1/refunds') {
+                    $decoded = json_decode((string) $body, true);
+                    $invId = (string) $decoded['invoice_id'];
+                    $this->extByInv[$invId] = (string) $decoded['external_order_id'];
+                    $wdId = 'wd_' . $invId;
+                    return jsonResponse(201, ['withdrawal_id' => $wdId, 'status' => 'completed']);
+                }
+                if ($method === 'GET' && str_starts_with($path, '/v1/refunds/wd_')) {
+                    $invId = substr($path, strlen('/v1/refunds/wd_'));
+                    $amount = $invId === 'inv_901' ? '60' : '40';
+                    return jsonResponse(200, [
+                        'withdrawal_id' => 'wd_' . $invId,
+                        'invoice_id' => $invId,
+                        'project_id' => 'prj_paymenter_live_001',
+                        'mode' => 'full',
+                        'external_order_id' => $this->extByInv[$invId] ?? '',
+                        'status' => 'completed',
+                        'amount' => $amount,
+                        'currency' => 'USDT',
+                        'network' => 'TRON',
+                        'first_sender' => 'TFirstSender901902000000000000000000',
+                        'is_test' => false,
+                    ]);
+                }
+                if ($method === 'GET' && ($path === '/v1/invoices/inv_901' || $path === '/v1/invoices/inv_902')) {
+                    $num = $path === '/v1/invoices/inv_901' ? '901' : '902';
+                    $amount = $num === '901' ? '60' : '40';
+                    return jsonResponse(200, [
+                        'invoice_id' => 'inv_' . $num,
+                        'project_id' => 'prj_paymenter_live_001',
+                        'status' => 'paid',
+                        'is_test' => false,
+                        'order' => ['external_id' => 'paymenter_' . $num . '_0', 'amount' => $amount, 'currency' => 'USD'],
+                        'refund_summary' => [
+                            'can_refund_full' => true,
+                            'can_refund_overpayment' => false,
+                            'full_refund_amount' => $amount,
+                            'overpayment_refund_amount' => null,
+                        ],
+                    ]);
+                }
+                return jsonResponse(200, ['items' => [], 'next_cursor' => null]);
+            }
+        };
+
+        $gateway = makeGateway(['mode' => 'live'], $db, $refundTransport, $clock);
+        $snap901 = auditSnapshot('901', 'inv_901', '60', $now, 'paid');
+        $snap901['transaction_id'] = '0xpaymos_901';
+        $gateway->getSnapshotStore()->save($snap901);
+
+        $snap902 = auditSnapshot('902', 'inv_902', '40', $now, 'paid');
+        $snap902['transaction_id'] = '0xpaymos_902';
+        $gateway->getSnapshotStore()->save($snap902);
+
+        // CMSP-11 invoice #901: panel offers full refund, submit completes cleanly WITHOUT crashing or cancelling Stripe-paid invoice!
+        $panel901 = $gateway->refundPanel(new Request('', [], $admin), '901');
+        assertSame(['full'], $panel901['body']['available_modes'], 'Bug #9: CMSP-11 duplicate-paid invoice must offer full refund.');
+        $sub901 = $gateway->refundSubmit(new Request(
+            json_encode(['invoice_id' => '901', 'mode' => 'full', 'request_token' => RefundIntentStore::uuid()]),
+            ['X-CSRF-TOKEN' => 'tok'],
+            $admin,
+            'tok'
+        ));
+        assertSame(200, $sub901['status'], 'Bug #9: CMSP-11 full refund must succeed.');
+        assertSame('completed', $sub901['body']['cash_state'], 'Bug #9: CMSP-11 cash_state must be completed.');
+        assertSame('applied', $sub901['body']['projection_state'], 'Bug #9: CMSP-11 projection_state must be applied (NOT native_review crash!).');
+        assertSame('paid', $inv901->status, 'Bug #9: Stripe-paid invoice #901 MUST remain paid!');
+        assertSame(0, count(ExtensionHelper::$refundLocallyCalls), 'Bug #9: Must NOT debit Paymenter ledger for unrecorded duplicate Paymos payment.');
+
+        // Cancelled invoice #902 with late Paymos payment: also refunds cleanly without touching cancelled Paymenter invoice!
+        $panel902 = $gateway->refundPanel(new Request('', [], $admin), '902');
+        assertSame(['full'], $panel902['body']['available_modes'], 'Bug #9/#1: Cancelled invoice with late Paymos payment must offer full refund.');
+        $sub902 = $gateway->refundSubmit(new Request(
+            json_encode(['invoice_id' => '902', 'mode' => 'full', 'request_token' => RefundIntentStore::uuid()]),
+            ['X-CSRF-TOKEN' => 'tok'],
+            $admin,
+            'tok'
+        ));
+        assertSame(200, $sub902['status'], 'Bug #9/#1: Cancelled invoice refund must succeed.');
+        assertSame('applied', $sub902['body']['projection_state'], 'Bug #9/#1: Projection must reach applied cleanly.');
+        assertSame('cancelled', $inv902->status, 'Bug #9/#1: Cancelled invoice remains cancelled.');
+    }
+
+    // ── 20. Bugs #10 & #11: Webhook transient 503 + zero SQL leak, and pay() catching \Throwable ─
+    function testBug10And11WebhookTransient503AndPayThrowableCatch(): void
+    {
+        resetGlobals();
+        $now = 1700860000;
+        $clock = static function () use (&$now): int { return $now; };
+        $db = new InMemoryDbDriver();
+
+        $inv = new Invoice(860, '20.00', 'USD', 'pending', 42);
+        Invoice::put($inv);
+        $apiData = auditInvoiceApi('860', 'inv_860', '20', 'paid');
+
+        // 1. PDOException leaking SQL query -> HTTP 503 with static temporary_failure (ZERO SQL leaked!)
+        $gwPdo = makeGateway(['mode' => 'live'], $db, new MockTransport([jsonResponse(200, $apiData)]), $clock);
+        $gwPdo->getSnapshotStore()->save(auditSnapshot('860', 'inv_860', '20', $now));
+        ExtensionHelper::$throwOnNextPayment = new \PDOException('SQLSTATE[42S02]: Base table paymos_settings SELECT secret_col failed');
+        $pdoResp = $gwPdo->webhook(auditSignedRequest('evt_860_pdo', 'invoice.paid', $apiData, $now));
+        assertSame(503, $pdoResp['status'], 'Bug #10: PDOException must return HTTP 503.');
+        assertSame(['error' => 'temporary_failure'], $pdoResp['body'], 'Bug #10: 503 response must NEVER leak SQL or PDO error message.');
+        assertSame(false, (new PdoEventStore($db, $clock))->isCommitted('evt_860_pdo'), 'Event reservation released on 503.');
+
+        // 2. Upstream 503 UnavailableException during reverse verify -> HTTP 503
+        $gw503 = makeGateway(['mode' => 'live'], $db, new MockTransport([
+            jsonResponse(503, ['type' => 'https://paymos.io/docs/errors/codes#unavailable', 'title' => 'Unavailable', 'status' => 503, 'detail' => 'db down', 'code' => 'unavailable']),
+            jsonResponse(503, ['type' => 'https://paymos.io/docs/errors/codes#unavailable', 'title' => 'Unavailable', 'status' => 503, 'detail' => 'db down', 'code' => 'unavailable']),
+            jsonResponse(503, ['type' => 'https://paymos.io/docs/errors/codes#unavailable', 'title' => 'Unavailable', 'status' => 503, 'detail' => 'db down', 'code' => 'unavailable']),
+        ]), $clock);
+        $resp503 = $gw503->webhook(auditSignedRequest('evt_860_503', 'invoice.paid', $apiData, $now));
+        assertSame(503, $resp503['status'], 'Bug #10: Upstream 503 must return HTTP 503.');
+        assertSame(['error' => 'temporary_failure'], $resp503['body'], 'Bug #10: Upstream 503 must return static temporary_failure.');
+
+        // 3. CurlTransport network timeout (\RuntimeException) -> HTTP 503
+        $timeoutTransport = new class implements TransportInterface {
+            public function request($method, $url, array $headers, $body, $timeoutSeconds): HttpResponse
+            {
+                throw new \RuntimeException('Paymos HTTP error: Operation timed out after 30000 milliseconds');
+            }
+        };
+        $gwTimeout = makeGateway(['mode' => 'live'], $db, $timeoutTransport, $clock);
+        $respTimeout = $gwTimeout->webhook(auditSignedRequest('evt_860_to', 'invoice.paid', $apiData, $now));
+        assertSame(503, $respTimeout['status'], 'Bug #10: CurlTransport timeout must return HTTP 503.');
+        assertSame(['error' => 'temporary_failure'], $respTimeout['body'], 'Bug #10: Timeout must not leak internal curl message.');
+
+        // 4. Bug #11: Paymos::pay() catches network timeouts, missing config, and missing currency -> safe HtmlString!
+        $htmlTimeout = $gwTimeout->pay(new Invoice(861, '20.00', 'USD', 'pending', 10), '20.00');
+        assertTrue($htmlTimeout instanceof \Illuminate\Support\HtmlString, 'Bug #11: CurlTransport timeout in pay() must return HtmlString.');
+        assertTrue(!str_contains((string) $htmlTimeout, 'timed out'), 'Bug #11: Raw curl error must not leak to buyer.');
+
+        $unconfiguredDb = new InMemoryDbDriver();
+        $unconfiguredGw = makeGateway(['mode' => 'live'], $unconfiguredDb, new MockTransport([]), $clock, false);
+        $htmlNoCfg = $unconfiguredGw->pay(new Invoice(862, '20.00', 'USD', 'pending', 10), '20.00');
+        assertTrue($htmlNoCfg instanceof \Illuminate\Support\HtmlString, 'Bug #11: Unconfigured credentials in pay() must return HtmlString.');
+
+        $missingCurrencyInv = new Invoice(863, '20.00', '', 'pending', 10);
+        $htmlNoCur = $gwPdo->pay($missingCurrencyInv, '20.00');
+        assertTrue($htmlNoCur instanceof \Illuminate\Support\HtmlString, 'Bug #11: Missing currency in pay() must return HtmlString.');
+    }
+
+    // ── 21. Bug #14: CredentialStore APP_PREVIOUS_KEYS rotation & transparent re-seal ─
+    function testBug14CredentialStoreAppPreviousKeysRotation(): void
+    {
+        resetGlobals();
+        $db = new InMemoryDbDriver();
+        $oldKey = 'base64:' . base64_encode(str_repeat('A', 32));
+        $newKey = 'base64:' . base64_encode(str_repeat('B', 32));
+        $wrongKey = 'base64:' . base64_encode(str_repeat('C', 32));
+
+        $oldStore = new CredentialStore($db, static fn (): string => $oldKey, static fn (): int => 1700870000);
+        $oldStore->saveCredentials(connectedEnvironments(true));
+        $oldStore->saveState(['device_code' => 'dc_rotate_1', 'expires_in' => 600]);
+        $cipherBefore = (string) $db->selectOne(CredentialStore::TABLE, ['setting_key' => 'credentials_v1'])['setting_value'];
+
+        // Rotate APP_KEY to $newKey with $oldKey in APP_PREVIOUS_KEYS -> decrypts AND transparently re-seals!
+        $rotatedStore = new CredentialStore(
+            $db,
+            static fn (): string => $newKey,
+            static fn (): int => 1700870010,
+            static fn (): array => [$wrongKey, $oldKey]
+        );
+        $loaded = $rotatedStore->loadCredentials();
+        assertSame('prj_paymenter_live_001', $loaded['live']['project_id'], 'Bug #14: Credentials must decrypt via APP_PREVIOUS_KEYS.');
+        assertSame('dc_rotate_1', $rotatedStore->loadState()['device_code'], 'Bug #14: Connect state must decrypt via APP_PREVIOUS_KEYS.');
+
+        $cipherAfter = (string) $db->selectOne(CredentialStore::TABLE, ['setting_key' => 'credentials_v1'])['setting_value'];
+        assertTrue($cipherBefore !== $cipherAfter, 'Bug #14: Envelope must be transparently re-sealed under the new app.key.');
+
+        // Now remove APP_PREVIOUS_KEYS entirely -> reads directly under $newKey!
+        $newOnlyStore = new CredentialStore($db, static fn (): string => $newKey, static fn (): int => 1700870020);
+        assertSame('prj_paymenter_live_001', $newOnlyStore->loadCredentials()['live']['project_id'], 'Bug #14: Re-sealed envelope decrypts with new key alone.');
+
+        // Unrelated key still fails closed!
+        $badStore = new CredentialStore($db, static fn (): string => $wrongKey, static fn (): int => 1700870020, static fn (): array => []);
+        $threw = false;
+        try {
+            $badStore->loadCredentials();
+        } catch (\RuntimeException $e) {
+            $threw = true;
+        }
+        assertTrue($threw, 'Bug #14: Unrelated key must still fail closed.');
+    }
+
+    // ── 22. Bug #15: Paymos::refund() & hasValidCsrfToken() fail-closed + real Paymenter User ─
+    function testBug15FailClosedRefundAndCsrfAndRealPaymenterUser(): void
+    {
+        resetGlobals();
+        $now = 1700880000;
+        $clock = static function () use (&$now): int { return $now; };
+        $db = new InMemoryDbDriver();
+        $transport = new MockTransport([]);
+        $gateway = makeGateway(['mode' => 'live'], $db, $transport, $clock);
+
+        $inv = new Invoice(880, '25.00', 'USD', 'paid', 10);
+        $tx = new InvoiceTransaction(1, 880, '0xtx_880', '25.00');
+        $inv->transactions = [$tx];
+        Invoice::put($inv);
+        $snap = auditSnapshot('880', 'inv_880', '25', $now, 'paid');
+        $snap['transaction_id'] = '0xtx_880';
+        $gateway->getSnapshotStore()->save($snap);
+
+        // 1. Unauthenticated Paymos::refund() (Auth::user() === null) MUST throw refund_admin_access_denied!
+        Auth::$currentUser = null;
+        $deniedNull = '';
+        try {
+            $gateway->refund($tx, '25.00');
+        } catch (\RuntimeException $e) {
+            $deniedNull = $e->getMessage();
+        }
+        assertSame('refund_admin_access_denied', $deniedNull, 'Bug #15: Unauthenticated Paymos::refund() must fail closed.');
+
+        // 2. Customer without admin.invoices.update MUST also be denied!
+        Auth::$currentUser = new PaymenterUserStub(99, ['client.invoices.view']);
+        $deniedCust = '';
+        try {
+            $gateway->refund($tx, '25.00');
+        } catch (\RuntimeException $e) {
+            $deniedCust = $e->getMessage();
+        }
+        assertSame('refund_admin_access_denied', $deniedCust, 'Bug #15: Customer Paymos::refund() must fail closed.');
+        assertSame(0, count($transport->requests()), 'Bug #15: 0 HTTP calls on unauthorized refund().');
+
+        // 3. Missing session ($sessionCsrfToken = null) on POST admin route MUST fail closed with HTTP 419!
+        $realAdmin = new PaymenterUserStub(1, ['admin.gateways.update', 'admin.invoices.update']);
+        $noSessionReq = new Request('{}', ['X-CSRF-TOKEN' => 'any'], $realAdmin, null);
+        assertSame(419, $gateway->connectStart($noSessionReq)['status'], 'Bug #15: Absent session CSRF token must return 419 (fail closed).');
+        assertSame(419, $gateway->refundSubmit($noSessionReq)['status'], 'Bug #15: Absent session CSRF token on refundSubmit must return 419.');
+        assertSame(0, count($transport->requests()), 'Bug #15: 0 HTTP calls when session token is absent.');
+
+        // 4. Real Paymenter User::hasPermission() (with Role having NO hasPermission) passes admin auth!
+        $panelResp = $gateway->refundPanel(new Request('', [], $realAdmin), '880');
+        assertSame(200, $panelResp['status'], 'Realistic PaymenterUserStub::hasPermission() must authorize refundPanel.');
+    }
+
+    // ── 23. Bug #16: RefundAdapter::callback() refund_mode, strict bool is_test, shared-project 200 ─
+    function testBug16RefundCallbackRefundModeStrictBoolAndSharedProject(): void
+    {
+        resetGlobals();
+        $now = 1700890000;
+        $clock = static function () use (&$now): int { return $now; };
+        $db = new InMemoryDbDriver();
+
+        $inv = new Invoice(890, '50.00', 'USD', 'paid', 42);
+        $inv->remaining = '0';
+        $tx = new InvoiceTransaction(1, 890, '0xtx_890', '50.00');
+        $inv->transactions = [$tx];
+        Invoice::put($inv);
+
+        $transport = new MockTransport([
+            jsonResponse(200, [
+                'withdrawal_id' => 'wd_rm_890',
+                'invoice_id' => 'inv_890',
+                'project_id' => 'prj_paymenter_live_001',
+                'mode' => 'full',
+                'external_order_id' => 'dash_rm_890',
+                'status' => 'completed',
+                'amount' => '50',
+                'currency' => 'USDT',
+                'network' => 'TRON',
+                'first_sender' => 'TFirstSender890000000000000000000000',
+                'is_test' => false,
+            ]),
+            jsonResponse(200, [
+                'invoice_id' => 'inv_890',
+                'project_id' => 'prj_paymenter_live_001',
+                'status' => 'paid',
+                'is_test' => false,
+                'order' => ['external_id' => 'paymenter_890_0', 'amount' => '50', 'currency' => 'USD'],
+            ]),
+        ]);
+
+        $gateway = makeGateway(['mode' => 'live'], $db, $transport, $clock);
+        $snap = auditSnapshot('890', 'inv_890', '50', $now, 'paid');
+        $snap['transaction_id'] = '0xtx_890';
+        $gateway->getSnapshotStore()->save($snap);
+
+        // 1. Shared-project external refund (invoice NOT belonging to this Paymenter install) -> HTTP 200 (NO 409 storm!)
+        $sharedResp = $gateway->webhook(auditSignedRequest('evt_890_shared', 'withdrawal.completed', [
+            'type' => 'refund',
+            'withdrawal_id' => 'wd_other_store_1',
+            'invoice_id' => 'inv_other_store_1',
+            'project_id' => 'prj_paymenter_live_001',
+            'refund_mode' => 'full',
+            'external_order_id' => 'woocommerce_999',
+            'is_test' => false,
+        ], $now));
+        assertSame(200, $sharedResp['status'], 'Bug #16: Shared-project unknown refund must return HTTP 200, not 409 retry storm.');
+
+        // 2. Non-boolean is_test ("false" string) MUST be rejected strictly!
+        $badBoolResp = $gateway->webhook(auditSignedRequest('evt_890_badbool', 'withdrawal.completed', [
+            'type' => 'refund',
+            'withdrawal_id' => 'wd_rm_890',
+            'invoice_id' => 'inv_890',
+            'project_id' => 'prj_paymenter_live_001',
+            'refund_mode' => 'full',
+            'external_order_id' => 'dash_rm_890',
+            'is_test' => 'false',
+        ], $now));
+        assertSame(400, $badBoolResp['status'], 'Bug #16: String is_test="false" must be rejected strictly.');
+
+        // 3. Dashboard webhook with refund_mode (without mode) MUST sync and project cleanly!
+        $rmResp = $gateway->webhook(auditSignedRequest('evt_890_rm', 'withdrawal.completed', [
+            'type' => 'refund',
+            'withdrawal_id' => 'wd_rm_890',
+            'invoice_id' => 'inv_890',
+            'project_id' => 'prj_paymenter_live_001',
+            'refund_mode' => 'full',
+            'external_order_id' => 'dash_rm_890',
+            'is_test' => false,
+        ], $now));
+        assertSame(200, $rmResp['status'], 'Bug #16: refund_mode-only Dashboard refund webhook must succeed.');
+        assertSame('refunded', $inv->status, 'Bug #16: refund_mode-only Dashboard refund must project locally.');
+    }
+
+    // ── 24. Bug #17: Laravel connection transaction delegation, reconnect survival, console schedule guard ─
+    function testBug17LaravelConnectionTransactionsReconnectAndConsoleSchedule(): void
+    {
+        resetGlobals();
+
+        // 1. Verify PdoDbDriver::fromLaravel() delegates transactions to Laravel connection & survives PDO reconnect!
+        $pdo1 = new RecordingPdo('mysql', true, false);
+        $pdo2 = new RecordingPdo('mysql', true, false);
+        $conn = new class($pdo1) {
+            public \PDO $currentPdo;
+            public int $txLevel = 0;
+            public int $begins = 0;
+            public int $commits = 0;
+            public int $rollbacks = 0;
+            public string $prefix = 'bill_';
+
+            public function __construct(\PDO $pdo) { $this->currentPdo = $pdo; }
+            public function getPdo(): \PDO { return $this->currentPdo; }
+            public function getTablePrefix(): string { return $this->prefix; }
+            public function transactionLevel(): int { return $this->txLevel; }
+            public function beginTransaction(): void { $this->begins++; $this->txLevel++; }
+            public function commit(): void { $this->commits++; $this->txLevel = max(0, $this->txLevel - 1); }
+            public function rollBack(): void { $this->rollbacks++; $this->txLevel = max(0, $this->txLevel - 1); }
+        };
+
+        $driver = PdoDbDriver::fromLaravel(static fn (): object => $conn);
+        assertSame('bill_', $driver->tablePrefix(), 'Bug #26: fromLaravel() must read getTablePrefix().');
+
+        $driver->beginTransaction();
+        assertSame(true, $driver->inTransaction(), 'Bug #17: inTransaction() delegates to Laravel transactionLevel().');
+        assertSame(1, $conn->begins, 'Bug #17: beginTransaction() delegates to Laravel Connection.');
+        $driver->commit();
+        assertSame(1, $conn->commits, 'Bug #17: commit() delegates to Laravel Connection.');
+        assertSame(false, $driver->inTransaction(), 'Transaction level returns to 0.');
+
+        // Simulate MySQL idle timeout reconnect swapping underlying PDO object!
+        $conn->currentPdo = $pdo2;
+        $driver->selectOne(CredentialStore::TABLE, ['setting_key' => 'k']);
+        assertSame(1, count($pdo2->preparedCalls), 'Bug #17: PdoDbDriver must dynamically use fresh reconnected PDO.');
+        assertTrue(str_contains($pdo2->preparedCalls[0]['sql'], 'bill_paymos_settings'), 'Bug #26: Reconnected query preserves table prefix.');
+
+        // 2. Paymos::boot() skips Schedule::call() on web HTTP requests (runningInConsole = false)!
+        \PaymosTestGlobalState::$runningInConsole = false;
+        Schedule::reset();
+        $webGw = makeGateway(['mode' => 'live']);
+        $webGw->boot();
+        assertSame(0, count(Schedule::$events), 'Bug #17: Web HTTP requests must NOT eagerly register Schedule::call().');
+
+        \PaymosTestGlobalState::$runningInConsole = true;
+        $cliGw = makeGateway(['mode' => 'live']);
+        $cliGw->boot();
+        assertSame(1, count(Schedule::$events), 'Bug #17: Console/schedule:work MUST register Schedule::call().');
+    }
+
+    // ── 25. Bugs #18, #19, #21, #22, #25: Autoloader prepend, defer backoff, cursor safety, lifecycle/disconnect, admin notifier retry ─
+    function testBug18_19_21_22_25LifecycleDeferCursorAtomicAndNotifier(): void
+    {
+        resetGlobals();
+        $now = 1700900000;
+        $clock = static function () use (&$now): int { return $now; };
+
+        // Bug #18: Autoloader must be registered with prepend=true (appears at front of spl_autoload_functions)
+        $loaders = spl_autoload_functions();
+        assertTrue(is_array($loaders) && count($loaders) >= 1, 'Autoloader must be registered.');
+        $autoloadSource = (string) file_get_contents(dirname(__DIR__) . '/src/Autoloader.php');
+        assertTrue(str_contains($autoloadSource, '}, true, true);'), 'Bug #18: Autoloader::register() must pass $prepend = true.');
+
+        // Bug #19: RefundIntentStore::defer() short backoff for recoverable refund_read_unavailable & unprojected completed
+        $db19 = new InMemoryDbDriver();
+        $store19 = new RefundIntentStore($db19, null, $clock);
+        $installId = $store19->installationId();
+
+        // Case A: refund_read_unavailable with candidateWithdrawalId and readRetryCount = 1 (< 6) -> 60s, NOT 86400s!
+        $opCand = RefundIntentStore::uuid();
+        $store19->withPaymentLock('910', function () use ($store19, $installId, $opCand, $now): void {
+            $intent = new \Paymos\Plugin\RefundIntent([
+                'operation_id' => $opCand,
+                'request_token' => RefundIntentStore::uuid(),
+                'installation_id' => $installId,
+                'platform' => 'paymenter',
+                'native_payment_key' => '910',
+                'invoice_id' => 'inv_910',
+                'project_id' => 'prj_paymenter_live_001',
+                'environment' => 'live',
+                'mode' => RefundStates::OVERPAYMENT,
+            ]);
+            $store19->createIntent($intent);
+            $store19->recordReadCandidate($opCand, 'wd_cand_910', 1);
+            $store19->recordState($opCand, RefundStates::REVIEW, RefundStates::NATIVE_REVIEW, 'refund_read_unavailable');
+            $store19->defer($opCand, $now);
+        });
+        $rowCand = $db19->selectOne(RefundIntentStore::TABLE, ['operation_id' => $opCand]);
+        assertSame($now + 60, (int) $rowCand['next_check'], 'Bug #19: Recoverable refund_read_unavailable must back off 60s, NOT 86400s.');
+
+        // Once retries reach MAX_READ_RETRIES (6), defer switches to 86400s
+        $store19->withPaymentLock('910', function () use ($store19, $opCand, $now): void {
+            $store19->recordReadCandidate($opCand, 'wd_cand_910', 6);
+            $store19->defer($opCand, $now);
+        });
+        $rowExhausted = $db19->selectOne(RefundIntentStore::TABLE, ['operation_id' => $opCand]);
+        assertSame($now + 86400, (int) $rowExhausted['next_check'], 'Bug #19: Exhausted read retries must fall back to 86400s.');
+
+        // Case B: cash_state = completed with projection_state = pending -> 60s, NOT 86400s!
+        $opUnproj = RefundIntentStore::uuid();
+        $store19->withPaymentLock('911', function () use ($store19, $installId, $opUnproj, $now): void {
+            $intent = new \Paymos\Plugin\RefundIntent([
+                'operation_id' => $opUnproj,
+                'request_token' => RefundIntentStore::uuid(),
+                'installation_id' => $installId,
+                'platform' => 'paymenter',
+                'native_payment_key' => '911',
+                'invoice_id' => 'inv_911',
+                'project_id' => 'prj_paymenter_live_001',
+                'environment' => 'live',
+                'mode' => RefundStates::OVERPAYMENT,
+            ]);
+            $store19->createIntent($intent);
+            $store19->recordState($opUnproj, RefundStates::COMPLETED, RefundStates::PROJECTION_PENDING, null);
+            $store19->defer($opUnproj, $now);
+        });
+        $rowUnproj = $db19->selectOne(RefundIntentStore::TABLE, ['operation_id' => $opUnproj]);
+        assertSame($now + 60, (int) $rowUnproj['next_check'], 'Bug #19: Unprojected completed refund must back off 60s, NOT 86400s.');
+
+        // Once projection_state = applied, defer uses 86400s
+        $store19->withPaymentLock('911', function () use ($store19, $opUnproj, $now): void {
+            $store19->recordState($opUnproj, RefundStates::COMPLETED, RefundStates::PROJECTION_APPLIED, null);
+            $store19->defer($opUnproj, $now);
+        });
+        $rowApplied = $db19->selectOne(RefundIntentStore::TABLE, ['operation_id' => $opUnproj]);
+        assertSame($now + 86400, (int) $rowApplied['next_check'], 'Bug #19: Applied completed refund backs off 86400s.');
+
+        // Bug #21: Reconciler does NOT prematurely advance reconcile_cursor past unprocessed rows
+        $db21 = new InMemoryDbDriver();
+        $cursorSnapshotsDuringRun = [];
+        $gw21 = null;
+        $transport21 = new class($cursorSnapshotsDuringRun, $gw21) implements TransportInterface {
+            public int $calls = 0;
+            private array $snapshots;
+            private ?Paymos $gw;
+            public function __construct(array &$snapshots, ?Paymos &$gw) { $this->snapshots = &$snapshots; $this->gw = &$gw; }
+            public function request($method, $url, array $headers, $body, $timeoutSeconds): HttpResponse
+            {
+                $path = (string) parse_url($url, PHP_URL_PATH);
+                if ($method === 'GET' && str_starts_with($path, '/v1/invoices/')) {
+                    $this->calls++;
+                    if ($this->calls === 1 && $this->gw !== null) {
+                        // On row 1 (before row 1 finishes), reconcile_cursor MUST NOT already be at row 50!
+                        $this->snapshots[] = $this->gw->getCredentialStore()->getSetting('reconcile_cursor');
+                    }
+                    $id = substr($path, strlen('/v1/invoices/'));
+                    $ref = substr($id, strlen('inv_c21_'));
+                    return jsonResponse(200, [
+                        'invoice_id' => $id,
+                        'project_id' => 'prj_paymenter_live_001',
+                        'status' => 'awaiting_client',
+                        'is_test' => false,
+                        'order' => ['external_id' => 'paymenter_' . $ref . '_0', 'amount' => '5', 'currency' => 'USD'],
+                    ]);
+                }
+                return jsonResponse(200, ['items' => [], 'next_cursor' => null]);
+            }
+        };
+        $gw21 = makeGateway(['mode' => 'live'], $db21, $transport21, $clock);
+        for ($i = 1; $i <= 52; $i++) {
+            $ref = (string) (3000 + $i);
+            $r = auditSnapshot($ref, 'inv_c21_' . $ref, '5', $now, 'awaiting_client');
+            $r['created_at'] = $now - 500 + $i;
+            $gw21->getSnapshotStore()->save($r);
+        }
+        $gw21->runScheduledReconciliation(true);
+        assertSame(1, count($cursorSnapshotsDuringRun), 'Bug #21: Callback must observe cursor state on row 1.');
+        assertSame(null, $cursorSnapshotsDuringRun[0], 'Bug #21: reconcile_cursor must NOT be advanced to row 50 before processing row 1.');
+        assertTrue($gw21->getCredentialStore()->getSetting('reconcile_cursor') !== null, 'Bug #21: Cursor is persisted after completing batch of 50.');
+
+        // Bug #22: Gateway lifecycle hooks enabled() / disabled() / connectDisconnect() / uninstalled()
+        $db22 = new InMemoryDbDriver();
+        $gw22 = makeGateway(['mode' => 'live'], $db22, new MockTransport([]), $clock);
+        $gw22->enabled();
+        assertTrue($db22->schemaEnsured, 'Bug #22: enabled() must ensure schema.');
+        $gw22->getCredentialStore()->saveState(['device_code' => 'ephemeral_dc', 'expires_in' => 600]);
+        $gw22->disabled();
+        assertSame([], $gw22->getCredentialStore()->loadState(), 'Bug #22: disabled() clears ephemeral connect state.');
+        assertTrue($gw22->getCredentialStore()->loadCredentials() !== [], 'Bug #22: disabled() preserves credentials for in-flight webhooks/refunds.');
+
+        $gwAdmin = new PaymenterUserStub(1, ['admin.gateways.update']);
+        $cust = new PaymenterUserStub(2, []);
+        assertSame(403, $gw22->connectDisconnect(new Request('{}', ['X-CSRF-TOKEN' => 't'], $cust, 't'))['status'], 'Bug #22: Disconnect rejects non-admin.');
+        assertSame(419, $gw22->connectDisconnect(new Request('{}', ['X-CSRF-TOKEN' => 'bad'], $gwAdmin, 't'))['status'], 'Bug #22: Disconnect enforces CSRF.');
+        $discResp = $gw22->connectDisconnect(new Request('{}', ['X-CSRF-TOKEN' => 't'], $gwAdmin, 't'));
+        assertSame(200, $discResp['status'], 'Bug #22: Authorized admin disconnect succeeds.');
+        assertSame([], $gw22->getCredentialStore()->loadCredentials(), 'Bug #22: Disconnect removes encrypted credentials.');
+
+        $gw22->getCredentialStore()->saveCredentials(connectedEnvironments(true));
+        $gw22->uninstalled();
+        assertSame([], $gw22->getCredentialStore()->loadCredentials(), 'Bug #22: uninstalled() clears credentials.');
+
+        // Bug #25 (Part 1): Admin notifier must NOT cache on mail failure -> retries cleanly, then caches for 24h after success!
+        $db25 = new InMemoryDbDriver();
+        $inv950 = new Invoice(950, '30.00', 'USD', 'pending', 42);
+        Invoice::put($inv950);
+        $late950 = auditInvoiceApi('950', 'inv_950', '30', 'expired');
+        $late950['paid_late_at'] = $now;
+        $gw25 = makeGateway(['mode' => 'live'], $db25, new MockTransport([jsonResponse(200, $late950)]), $clock);
+        $gw25->getSnapshotStore()->save(auditSnapshot('950', 'inv_950', '30', $now, 'expired'));
+
+        NotificationHelper::$throwOnNext = new \RuntimeException('SMTP connection refused');
+        $refNotify = new \ReflectionMethod($gw25, 'notifyAdmin');
+        $refNotify->invoke($gw25, '950', 'Manual review: test note');
+        assertSame(0, count(NotificationHelper::$sent), 'First attempt failed in SMTP.');
+        assertSame([], Cache::$store, 'Bug #25: Failed email send MUST NOT persist 24h cache key.');
+
+        $refNotify->invoke($gw25, '950', 'Manual review: test note');
+        assertSame(1, count(NotificationHelper::$sent), 'Bug #25: Retry after SMTP failure MUST send email.');
+        $refNotify->invoke($gw25, '950', 'Manual review: test note');
+        assertSame(1, count(NotificationHelper::$sent), 'Bug #25: Duplicate within 24h after success is deduplicated.');
+
+        // Bug #25 (Part 2): Failed InvoiceTransaction must NOT suppress CMSP-11 manual-review warning!
+        $inv951 = new Invoice(951, '30.00', 'USD', 'paid', 42);
+        $inv951->remaining = '0';
+        $failedTx = new InvoiceTransaction(1, 951, '0xaudit_951', '30.00');
+        $failedTx->status = 'failed';
+        $inv951->transactions = [$failedTx];
+        Invoice::put($inv951);
+        $paid951 = auditInvoiceApi('951', 'inv_951', '30', 'paid');
+        $gw951 = makeGateway(['mode' => 'live'], $db25, new MockTransport([jsonResponse(200, $paid951)]), $clock);
+        $gw951->getSnapshotStore()->save(auditSnapshot('951', 'inv_951', '30', $now));
+        $gw951->webhook(auditSignedRequest('evt_951_paid', 'invoice.paid', $paid951, $now));
+        $manual951 = array_filter($gw951->getRecordedNotes(), static fn (array $n): bool => str_contains($n['note'], 'Manual review'));
+        assertSame(1, count($manual951), 'Bug #25: Failed transaction with matching ID must NOT suppress CMSP-11 manual-review warning.');
+        // Conformance contract check when PAYMOS_CONFORMANCE_CONTRACT is provided (e.g. publish-plugins.sh / test-plugin-paymenter.ps1)
+        $contractPath = getenv('PAYMOS_CONFORMANCE_CONTRACT');
+        if (is_string($contractPath) && trim($contractPath) !== '' && is_file($contractPath)) {
+            $contract = json_decode((string) file_get_contents($contractPath), true);
+            assertTrue(is_array($contract) && ($contract['schema'] ?? null) === 1, 'PAYMOS_CONFORMANCE_CONTRACT must parse cleanly.');
+            assertSame($contract['base_url'] ?? null, Config::DEFAULT_BASE_URL, 'Config::DEFAULT_BASE_URL must match conformance contract base_url.');
+        }
+    }
+
+    $onlyFilter = null;
+    foreach ($argv ?? [] as $arg) {
+        if (is_string($arg) && str_starts_with($arg, '--only=')) {
+            $onlyFilter = substr($arg, strlen('--only='));
+        }
     }
 
     $tests = [
@@ -3550,11 +5049,28 @@ PHP;
         'pdo_db_driver_transaction_and_dialect_safety' => __NAMESPACE__ . '\\testPdoDbDriverTransactionAndDialectSafety',
         'six_native_locales_and_package_conformance' => __NAMESPACE__ . '\\testSixNativeLocalesAndPackageConformance',
         'paymenter_v15_fallback_refund_projection' => __NAMESPACE__ . '\\testPaymenterV15FallbackRefundProjection',
+        'real_sqlite_pdo_driver_and_cross_process_flock' => __NAMESPACE__ . '\\testRealSqlitePdoDriverAndCrossProcessFlock',
+        'postgres_advisory_lock_keys_and_mysql_64_char_limit' => __NAMESPACE__ . '\\testPostgresAdvisoryLockKeysAndMysql64CharLimit',
+        'bug01_cancelled_and_draft_invoices_never_reopened' => __NAMESPACE__ . '\\testBug01CancelledAndDraftInvoicesNeverReopened',
+        'bug03_conflict_409_preserves_creating_intent_and_products' => __NAMESPACE__ . '\\testBug03Conflict409PreservesCreatingIntentAndProductsReplay',
+        'bug04_per_invoice_locking_verified_tx_hash_and_no_downgrade' => __NAMESPACE__ . '\\testBug04PerInvoiceLockingVerifiedTxHashAndNoDowngrade',
+        'bug05_and_12_zero_remaining_non_pending_and_float_drift' => __NAMESPACE__ . '\\testBug05And12ZeroRemainingNonPendingAndFloatDrift',
+        'bug07_08_24_create_gateway_subdir_blade_livewire_and_slow_down' => __NAMESPACE__ . '\\testBug07_08_24CreateGatewaySubdirBladeLivewireAndSlowDown',
+        'bug09_cmsp11_and_cancelled_unrecorded_refund_projection' => __NAMESPACE__ . '\\testBug09Cmsp11AndCancelledUnrecordedRefundProjection',
+        'bug10_and_11_webhook_transient_503_and_pay_throwable_catch' => __NAMESPACE__ . '\\testBug10And11WebhookTransient503AndPayThrowableCatch',
+        'bug14_credential_store_app_previous_keys_rotation' => __NAMESPACE__ . '\\testBug14CredentialStoreAppPreviousKeysRotation',
+        'bug15_fail_closed_refund_and_csrf_and_real_paymenter_user' => __NAMESPACE__ . '\\testBug15FailClosedRefundAndCsrfAndRealPaymenterUser',
+        'bug16_refund_callback_refund_mode_strict_bool_and_shared_project' => __NAMESPACE__ . '\\testBug16RefundCallbackRefundModeStrictBoolAndSharedProject',
+        'bug17_laravel_connection_transactions_reconnect_and_console_schedule' => __NAMESPACE__ . '\\testBug17LaravelConnectionTransactionsReconnectAndConsoleSchedule',
+        'bug18_19_21_22_25_lifecycle_defer_cursor_atomic_and_notifier' => __NAMESPACE__ . '\\testBug18_19_21_22_25LifecycleDeferCursorAtomicAndNotifier',
     ];
 
     $passed = 0;
     $failed = 0;
     foreach ($tests as $name => $fn) {
+        if ($onlyFilter !== null && $name !== $onlyFilter) {
+            continue;
+        }
         try {
             $fn();
             $passed++;

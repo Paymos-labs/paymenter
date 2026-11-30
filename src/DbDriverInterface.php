@@ -30,10 +30,12 @@ interface DbDriverInterface
     public function selectOne(string $table, array $where, ?string $orderBy = null): ?array;
 
     /**
-     * @param array<string, scalar|null> $where
-     * @param array<string, scalar>      $gteWhere
-     * @param array<string, scalar>      $lteWhere
-     * @param array<string, scalar>      $gtWhere
+     * @param array<string, scalar|null>                                                 $where
+     * @param array<string, scalar>                                                      $gteWhere
+     * @param array<string, scalar>                                                      $lteWhere
+     * @param array<string, scalar>                                                      $gtWhere
+     * @param array<string, list<scalar>>                                                $notInWhere
+     * @param array{columns: array{0: string, 1: string}, values: array{0: scalar, 1: scalar}}|null $keysetDesc
      * @return list<array<string, mixed>>
      */
     public function selectAll(
@@ -43,7 +45,9 @@ interface DbDriverInterface
         ?int $limit = null,
         array $gteWhere = [],
         array $lteWhere = [],
-        array $gtWhere = []
+        array $gtWhere = [],
+        array $notInWhere = [],
+        ?array $keysetDesc = null
     ): array;
 
     /**

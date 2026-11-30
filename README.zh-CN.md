@@ -17,11 +17,11 @@
 - 使用 **HTTPS** 的面板地址（`APP_URL`）——拒绝通过明文 HTTP 连接
 - 已注册 Paymos 账户，并在 Paymos 控制台中选中目标项目
 
-在 Paymenter 服务器上无需执行 Composer 安装：发行包已将 `paymos/php-sdk` 内置于 `Paymos/vendor/paymos/php-sdk/`。后台管理与收银台提示内置 6 种语言：英文（`en`）、俄文（`ru`）、德文（`de`）、西班牙文（`es`）、土耳其文（`tr`）和简体中文（`zh-Hans`）。
+在 Paymenter 服务器上无需执行 Composer 安装：发行包已将 `paymos/php-sdk`（`^1.12.0`）内置于 `Paymos/vendor/paymos/php-sdk/`，并优先注册扩展自带的自动加载器。后台管理与收银台提示内置 6 种语言：英文（`en`）、俄文（`ru`）、德文（`de`）、西班牙文（`es`）、土耳其文（`tr`）和简体中文（`zh-Hans`）。
 
 ## 安装与一键连接
 
-1. 前往 [GitHub Releases](https://github.com/Paymos-labs/paymenter/releases/latest) 下载最新 `paymos-paymenter.zip` 安装包。
+1. 前往 [GitHub Releases](https://github.com/Paymos-labs/paymenter/releases/latest) 下载最新 `paymos-paymenter-vX.Y.Z.zip` 安装包。
 2. 将压缩包解压到 Paymenter 的 `extensions/Gateways/` 目录，保持如下目录结构：
 
    ```text

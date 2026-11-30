@@ -10,6 +10,7 @@ use Paymos\Plugin\EffectClaim;
 use Paymos\Plugin\ExternalRefundObservation;
 use Paymos\Plugin\NativeProjectionResult;
 use Paymos\Plugin\RefundCandidateStoreInterface;
+use Paymos\Plugin\RefundCoordinator;
 use Paymos\Plugin\RefundIntent;
 use Paymos\Plugin\RefundIntentPage;
 use Paymos\Plugin\RefundIntentStoreInterface;
@@ -130,15 +131,26 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
             return $action();
         }
 
-        // If an outer host transaction (e.g. Paymenter's ExtensionHelper::refund() DB::transaction())
-        // is already active on this connection, participate safely without starting a conflicting top-level beginTransaction().
+        // If an outer host transaction is already active on this connection, use a savepoint
+        // (via PdoDbDriver / Laravel Connection nested beginTransaction) so a caught exception
+        // rolls back cleanly without leaking partial writes or poisoning PostgreSQL (25P02),
+        // while keeping $ownsTransaction = false so outsideTransaction() never commits the host tx.
         if ($this->db->inTransaction()) {
+            $this->db->beginTransaction();
             $this->depth = 1;
             $this->ownsTransaction = false;
             try {
                 $result = $action();
                 $this->assertOwned();
+                if (!$this->db->commit()) {
+                    throw new \RuntimeException('refund_commit_unknown');
+                }
                 return $result;
+            } catch (\Throwable $error) {
+                if ($this->db->inTransaction()) {
+                    $this->db->rollBack();
+                }
+                throw $error;
             } finally {
                 $this->depth = 0;
             }
@@ -502,7 +514,22 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
         $this->transaction(function () use ($operationId, $now): void {
             $intent = $this->getIntent($operationId);
             $data = $intent->toArray();
-            $historical = in_array($intent->cashState(), [RefundStates::COMPLETED, RefundStates::FAILED, RefundStates::CANCELLED, RefundStates::REVIEW], true);
+            $cashState = $intent->cashState();
+            $projectionState = $intent->projectionState();
+            $reviewReason = $data['review_reason'] ?? null;
+
+            $recoverableReadRetry = $cashState === RefundStates::REVIEW
+                && $reviewReason === 'refund_read_unavailable'
+                && $intent->candidateWithdrawalId() !== null
+                && $intent->readRetryCount() < RefundCoordinator::MAX_READ_RETRIES;
+
+            // Keep short retry backoff for:
+            // 1. Recoverable candidate read retries (BUG-1347: refund_read_unavailable < MAX_READ_RETRIES)
+            // 2. Completed refunds whose local projection has not yet been applied
+            $historical = in_array($cashState, [RefundStates::FAILED, RefundStates::CANCELLED], true)
+                || ($cashState === RefundStates::COMPLETED && $projectionState === RefundStates::PROJECTION_APPLIED)
+                || ($cashState === RefundStates::REVIEW && !$recoverableReadRetry);
+
             $checks = (int) ($data['checks'] ?? 0) + 1;
             $changes = ['checks' => $checks];
             $createdAt = (int) ($data['created_at'] ?? $now);
@@ -514,7 +541,7 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
             }
 
             $delays = [60, 120, 300, 900, 3600];
-            $delay = $historical ? 86400 : $delays[min($checks, count($delays) - 1)];
+            $delay = $historical ? 86400 : $delays[min(max(0, $checks - 1), count($delays) - 1)];
             $this->save($intent, $changes, $now + $delay);
         });
     }

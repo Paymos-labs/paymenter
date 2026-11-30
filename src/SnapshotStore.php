@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Paymenter\Extensions\Gateways\Paymos\Internal;
 
+use Paymos\Exception\EventInProgressException;
 use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\StatusMapper;
 
@@ -15,15 +16,63 @@ final class SnapshotStore
     public const STATUS_CREATE_FAILED = 'create_failed';
     public const STATUS_INVOICE_MISSING = 'paymenter_invoice_missing';
 
+    private const EXCLUDED_RECONCILE_STATUSES = [
+        self::STATUS_CREATING,
+        self::STATUS_CREATE_FAILED,
+        self::STATUS_INVOICE_MISSING,
+        'paid',
+        'paid_over',
+        'underpaid',
+        'expired',
+        'cancelled',
+    ];
+
     private DbDriverInterface $db;
 
     /** @var callable */
     private $clock;
 
+    /** @var array<string, bool> Reentrancy tracker for per-invoice advisory locks. */
+    private array $heldInvoiceLocks = [];
+
     public function __construct(DbDriverInterface $db, ?callable $clock = null)
     {
         $this->db = $db;
         $this->clock = $clock ?: static fn (): int => time();
+    }
+
+    /**
+     * Acquire a per-invoice advisory lock serializing checkout, webhook, and reconciler mutations
+     * on the same Paymenter invoice.
+     *
+     * @template T
+     * @param callable(): T $action
+     * @return T
+     */
+    public function withInvoiceLock(string $platformRef, callable $action, int $timeoutSeconds = 10)
+    {
+        $ref = trim($platformRef);
+        if ($ref === '') {
+            throw new \InvalidArgumentException('Paymenter invoice identifier is required for locking.');
+        }
+
+        $lockName = 'paymos-paymenter-order:' . $ref;
+        if (!empty($this->heldInvoiceLocks[$lockName])) {
+            return $action();
+        }
+
+        $this->db->ensureSchema();
+        if (!$this->db->acquireNamedLock($lockName, $timeoutSeconds)) {
+            throw new EventInProgressException('Paymos invoice operation already in progress.');
+        }
+
+        $this->heldInvoiceLocks[$lockName] = true;
+        try {
+            return $action();
+        } finally {
+            unset($this->heldInvoiceLocks[$lockName]);
+            $this->db->releaseNamedLock($lockName);
+        }
     }
 
     /**
@@ -40,9 +89,23 @@ final class SnapshotStore
         $now = $this->now();
         $existing = $this->db->selectOne(self::TABLE, ['external_order_id' => $externalOrderId]);
 
-        $status = self::nullableString($snapshot['status'] ?? null)
+        $status = strtolower(
+            self::nullableString($snapshot['status'] ?? null)
             ?? self::nullableString($snapshot['final_status'] ?? null)
-            ?? self::STATUS_CREATING;
+            ?? self::STATUS_CREATING
+        );
+        $transactionId = self::nullableString($snapshot['transaction_id'] ?? ($existing['transaction_id'] ?? null));
+
+        // Non-downgrade guard: never overwrite an already-terminal snapshot with a non-final status
+        // (or downgrade a paid snapshot to an unpaid status) during concurrent checkout/webhook races.
+        if (is_array($existing)) {
+            $existingStatus = strtolower(trim((string) ($existing['status'] ?? '')));
+            if (self::isDowngrade($existingStatus, $status)) {
+                $status = $existingStatus;
+                $transactionId = self::nullableString($existing['transaction_id'] ?? null) ?? $transactionId;
+            }
+        }
+
         $paidLateNoted = self::nullableString($snapshot['paid_late_noted'] ?? null)
             ?? self::nullableString($existing['paid_late_noted'] ?? null);
 
@@ -58,10 +121,10 @@ final class SnapshotStore
             'environment' => strtolower(trim((string) ($snapshot['environment'] ?? ''))),
             'project_id' => trim((string) ($snapshot['project_id'] ?? '')),
             'payment_url' => trim((string) ($snapshot['payment_url'] ?? '')),
-            'transaction_id' => self::nullableString($snapshot['transaction_id'] ?? ($existing['transaction_id'] ?? null)),
+            'transaction_id' => $transactionId,
             'expires_at' => self::nullableInt($snapshot['expires_at'] ?? null),
             'renewal_attempt' => max(0, (int) ($snapshot['renewal_attempt'] ?? 0)),
-            'status' => strtolower($status),
+            'status' => $status,
             'paid_late_noted' => $paidLateNoted,
             'created_at' => isset($snapshot['created_at']) && is_numeric($snapshot['created_at'])
                 ? (int) $snapshot['created_at']
@@ -191,7 +254,7 @@ final class SnapshotStore
 
     /**
      * Return up to $limit non-final snapshots created at or after $sinceTimestamp (for 24h reconciler sweep).
-     * `$after` (the last row of the previous batch) continues to older rows on the next run.
+     * Filtering, deterministic keyset cursoring, and LIMIT happen in SQL so memory stays bounded.
      *
      * @param array{created_at: int, external_order_id: string}|null $after
      * @return list<array<string, mixed>>
@@ -199,22 +262,28 @@ final class SnapshotStore
     public function findUnpaidRecent(int $limit = 50, int $sinceTimestamp = 0, ?array $after = null): array
     {
         $this->db->ensureSchema();
+        $boundedLimit = max(1, $limit);
+        $keysetDesc = $after !== null
+            ? [
+                'columns' => ['created_at', 'external_order_id'],
+                'values' => [(int) $after['created_at'], (string) $after['external_order_id']],
+            ]
+            : null;
+
         $rows = $this->db->selectAll(
             self::TABLE,
             [],
-            'created_at DESC, updated_at DESC',
-            null,
-            ['created_at' => max(0, $sinceTimestamp)]
+            'created_at DESC, external_order_id DESC',
+            $boundedLimit,
+            ['created_at' => max(0, $sinceTimestamp)],
+            [],
+            [],
+            ['status' => self::EXCLUDED_RECONCILE_STATUSES],
+            $keysetDesc
         );
-        // Newest first, ties by external_order_id, so a cursor from the previous batch is stable.
-        usort($rows, static fn (array $a, array $b): int => ((int) ($b['created_at'] ?? 0) <=> (int) ($a['created_at'] ?? 0))
-            ?: strcmp((string) ($b['external_order_id'] ?? ''), (string) ($a['external_order_id'] ?? '')));
 
         $unpaid = [];
         foreach ($rows as $row) {
-            if ($after !== null && !self::isAfterCursor($row, $after)) {
-                continue;
-            }
             $status = strtolower(trim((string) ($row['status'] ?? '')));
             if ($status === self::STATUS_CREATING || $status === self::STATUS_CREATE_FAILED || $status === self::STATUS_INVOICE_MISSING) {
                 continue;
@@ -223,26 +292,12 @@ final class SnapshotStore
                 continue;
             }
             $unpaid[] = $row;
-            if (count($unpaid) >= max(1, $limit)) {
+            if (count($unpaid) >= $boundedLimit) {
                 break;
             }
         }
 
         return $unpaid;
-    }
-
-    /**
-     * @param array<string, mixed>                                $row
-     * @param array{created_at: int, external_order_id: string}  $cursor
-     */
-    private static function isAfterCursor(array $row, array $cursor): bool
-    {
-        $createdAt = (int) ($row['created_at'] ?? 0);
-        if ($createdAt !== (int) $cursor['created_at']) {
-            return $createdAt < (int) $cursor['created_at'];
-        }
-
-        return strcmp((string) ($row['external_order_id'] ?? ''), (string) $cursor['external_order_id']) < 0;
     }
 
     /**
@@ -271,40 +326,74 @@ final class SnapshotStore
 
     public function updateStatus(string $paymosInvoiceId, string $status): void
     {
+        $paymosInvoiceId = trim($paymosInvoiceId);
+        $nextStatus = strtolower(trim($status));
+        if ($paymosInvoiceId === '' || $nextStatus === '') {
+            return;
+        }
+
         $this->db->ensureSchema();
+        $existing = $this->db->selectOne(self::TABLE, ['paymos_invoice_id' => $paymosInvoiceId], 'updated_at DESC');
+        if ($existing === null) {
+            return;
+        }
+
+        $currentStatus = strtolower(trim((string) ($existing['status'] ?? '')));
+        if (self::isDowngrade($currentStatus, $nextStatus)) {
+            return;
+        }
+
         $this->db->updateWhere(
             self::TABLE,
             [
-                'status' => strtolower(trim($status)),
+                'status' => $nextStatus,
                 'updated_at' => $this->now(),
             ],
             [
-                'paymos_invoice_id' => trim($paymosInvoiceId),
+                'external_order_id' => (string) $existing['external_order_id'],
             ]
         );
     }
 
     public function updateStatusByExternalOrderId(string $externalOrderId, string $status): void
     {
+        $externalOrderId = trim($externalOrderId);
+        $nextStatus = strtolower(trim($status));
+        if ($externalOrderId === '' || $nextStatus === '') {
+            return;
+        }
+
         $this->db->ensureSchema();
+        $existing = $this->db->selectOne(self::TABLE, ['external_order_id' => $externalOrderId]);
+        if ($existing === null) {
+            return;
+        }
+
+        $currentStatus = strtolower(trim((string) ($existing['status'] ?? '')));
+        if (self::isDowngrade($currentStatus, $nextStatus)) {
+            return;
+        }
+
         $this->db->updateWhere(
             self::TABLE,
             [
-                'status' => strtolower(trim($status)),
+                'status' => $nextStatus,
                 'updated_at' => $this->now(),
             ],
             [
-                'external_order_id' => trim($externalOrderId),
+                'external_order_id' => $externalOrderId,
             ]
         );
     }
 
     /**
-     * Record idempotent paid_late marker on both column and payload_meta.
-     * Returns true on the first call for this snapshot, false if already noted.
+     * Atomically record idempotent paid_late marker on both column and payload_meta.
+     * Uses `paid_late_noted IS NULL` in WHERE so concurrent webhook + reconciler calls
+     * cannot both observe true and emit duplicate manual-review warnings.
      */
     public function markPaidLateNoted(string $externalOrderId, string $marker): bool
     {
+        $externalOrderId = trim($externalOrderId);
         $row = $this->findByExternalOrderId($externalOrderId);
         if ($row === null) {
             return false;
@@ -318,7 +407,7 @@ final class SnapshotStore
         $value = trim($marker) !== '' ? trim($marker) : '1';
         $meta['paid_late_noted'] = $value;
 
-        $this->db->updateWhere(
+        $affected = $this->db->updateWhere(
             self::TABLE,
             [
                 'paid_late_noted' => $value,
@@ -326,11 +415,12 @@ final class SnapshotStore
                 'updated_at' => $this->now(),
             ],
             [
-                'external_order_id' => trim($externalOrderId),
+                'external_order_id' => $externalOrderId,
+                'paid_late_noted' => null,
             ]
         );
 
-        return true;
+        return $affected === 1;
     }
 
     /**
@@ -375,6 +465,26 @@ final class SnapshotStore
         }
 
         return $meta['refund_markers'];
+    }
+
+    /**
+     * Refuse to downgrade terminal Paymos statuses back to non-final states,
+     * and refuse to overwrite a paid snapshot with any non-payment-complete status.
+     */
+    private static function isDowngrade(string $currentStatus, string $nextStatus): bool
+    {
+        if ($currentStatus === '' || $currentStatus === $nextStatus) {
+            return false;
+        }
+
+        if (
+            StatusMapper::invoiceAction('', $currentStatus) === StatusMapper::ACTION_PAYMENT_COMPLETE
+            && StatusMapper::invoiceAction('', $nextStatus) !== StatusMapper::ACTION_PAYMENT_COMPLETE
+        ) {
+            return true;
+        }
+
+        return StatusMapper::isFinalStatus($currentStatus) && !StatusMapper::isFinalStatus($nextStatus);
     }
 
     /**

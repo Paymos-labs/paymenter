@@ -24,14 +24,19 @@ final class CredentialStore
     /** @var callable */
     private $clock;
 
+    /** @var callable|null */
+    private $previousKeysProvider;
+
     public function __construct(
         DbDriverInterface $db,
         ?callable $keyProvider = null,
-        ?callable $clock = null
+        ?callable $clock = null,
+        ?callable $previousKeysProvider = null
     ) {
         $this->db = $db;
         $this->keyProvider = $keyProvider;
         $this->clock = $clock ?: static fn (): int => time();
+        $this->previousKeysProvider = $previousKeysProvider;
     }
 
     /**
@@ -69,6 +74,12 @@ final class CredentialStore
             'schema' => 1,
             'environments' => $normalized,
         ]);
+    }
+
+    public function clearCredentials(): void
+    {
+        $this->deleteSetting(self::CREDENTIALS_KEY);
+        $this->clearState();
     }
 
     /**
@@ -176,6 +187,10 @@ final class CredentialStore
     }
 
     /**
+     * Open an authenticated AES-256-GCM envelope using the current app.key,
+     * falling back to Laravel's app.previous_keys (APP_PREVIOUS_KEYS) during key rotation
+     * and transparently re-sealing the envelope under the current app.key.
+     *
      * @return array<string, mixed>
      */
     private function loadEnvelope(string $settingKey, string $aad): array
@@ -185,7 +200,33 @@ final class CredentialStore
             return [];
         }
 
-        return AesGcmEnvelope::open($encoded, $this->keyMaterial(), $aad);
+        $currentKey = $this->keyMaterial();
+
+        try {
+            return AesGcmEnvelope::open($encoded, $currentKey, $aad);
+        } catch (\Throwable $primaryError) {
+            foreach ($this->previousKeyMaterials() as $previousKey) {
+                if (hash_equals($currentKey, $previousKey)) {
+                    continue;
+                }
+                try {
+                    $decoded = AesGcmEnvelope::open($encoded, $previousKey, $aad);
+                } catch (\Throwable $e) {
+                    continue;
+                }
+
+                // Re-seal transparently under the active app.key so subsequent reads succeed directly.
+                try {
+                    $this->saveEnvelope($settingKey, $aad, $decoded);
+                } catch (\Throwable $e) {
+                    // Best-effort re-seal; return decrypted payload even if storage is temporarily read-only.
+                }
+
+                return $decoded;
+            }
+
+            throw $primaryError;
+        }
     }
 
     /**
@@ -214,17 +255,69 @@ final class CredentialStore
             throw new \RuntimeException('Paymenter app.key is not configured.');
         }
 
+        $material = self::normalizeKeyMaterial($raw);
+        if ($material === null) {
+            throw new \RuntimeException(
+                str_starts_with(trim($raw), 'base64:')
+                    ? 'Paymenter app.key is invalid.'
+                    : 'Paymenter app.key is not configured.'
+            );
+        }
+
+        return $material;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function previousKeyMaterials(): array
+    {
+        $rawList = null;
+        if ($this->previousKeysProvider !== null) {
+            $rawList = ($this->previousKeysProvider)();
+        } elseif ($this->keyProvider === null && function_exists('config')) {
+            try {
+                $rawList = \config('app.previous_keys', []);
+            } catch (\Throwable $e) {
+                $rawList = [];
+            }
+        }
+
+        if (is_string($rawList)) {
+            $rawList = array_filter(array_map('trim', explode(',', $rawList)), static fn (string $v): bool => $v !== '');
+        }
+        if (!is_array($rawList)) {
+            return [];
+        }
+
+        $keys = [];
+        foreach ($rawList as $candidate) {
+            $normalized = self::normalizeKeyMaterial($candidate);
+            if ($normalized !== null) {
+                $keys[] = $normalized;
+            }
+        }
+
+        return $keys;
+    }
+
+    private static function normalizeKeyMaterial(mixed $raw): ?string
+    {
+        if (!is_string($raw)) {
+            return null;
+        }
+
         $material = trim($raw);
+        if ($material === '') {
+            return null;
+        }
+
         if (str_starts_with($material, 'base64:')) {
             $decoded = base64_decode(substr($material, 7), true);
             if (!is_string($decoded) || $decoded === '') {
-                throw new \RuntimeException('Paymenter app.key is invalid.');
+                return null;
             }
             return $decoded;
-        }
-
-        if ($material === '') {
-            throw new \RuntimeException('Paymenter app.key is not configured.');
         }
 
         return $material;

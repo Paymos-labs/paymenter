@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Paymenter\Extensions\Gateways\Paymos\Internal;
 
 use Paymos\Client;
+use Paymos\Exception\ApiException;
 use Paymos\Exception\DuplicateEventException;
 use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
@@ -51,9 +52,9 @@ final class CallbackProcessor
     /**
      * Handle a signed Paymos webhook across Sandbox and Live environments.
      *
-     * @param callable(string): (?array{id: string, amount: string, total?: string, currency: string, is_paid: bool}) $loadBillingInvoice
-     * @param callable(string, string, string, array<string, mixed>): void                                            $applyPayment
-     * @param callable(string, string, array<string, mixed>): void                                                    $recordNote
+     * @param callable(string): (?array{id: string, amount: string, total?: string, currency: string, status?: string, is_paid: bool, transaction_ids?: list<string>}) $loadBillingInvoice
+     * @param callable(string, string, string, array<string, mixed>): void                                                                                                $applyPayment
+     * @param callable(string, string, array<string, mixed>): void                                                                                                        $recordNote
      * @return array{status: int, body: array<string, mixed>, duplicate: bool}
      */
     public function handle(
@@ -65,7 +66,6 @@ final class CallbackProcessor
         ?int $now = null
     ): array {
         $reservedEventId = null;
-        $refundDelivery = false;
 
         try {
             $verified = (new MultiEnvironmentWebhookVerifier($this->config->webhookSecrets(), $this->eventStore))
@@ -82,7 +82,6 @@ final class CallbackProcessor
                 str_starts_with(strtolower($event->type()), 'withdrawal.')
                 && (($data['type'] ?? '') === 'refund' || !empty($data['invoice_id']))
             ) {
-                $refundDelivery = true;
                 if ($this->refundHandler !== null) {
                     ($this->refundHandler)($event, $environment);
                 }
@@ -131,7 +130,7 @@ final class CallbackProcessor
                 'duplicate' => true,
             ];
         } catch (EventInProgressException $e) {
-            if ($refundDelivery && $reservedEventId !== null) {
+            if ($reservedEventId !== null) {
                 $this->releaseEvent($reservedEventId);
             }
             return [
@@ -161,6 +160,34 @@ final class CallbackProcessor
                 'body' => ['error' => 'configuration_error'],
                 'duplicate' => false,
             ];
+        } catch (\PDOException $e) {
+            if ($reservedEventId !== null) {
+                $this->releaseEvent($reservedEventId);
+            }
+            $this->log('error', 'Paymos webhook temporary database failure: ' . $e->getMessage());
+            return [
+                'status' => 503,
+                'body' => ['error' => 'temporary_failure'],
+                'duplicate' => false,
+            ];
+        } catch (ApiException $e) {
+            if ($reservedEventId !== null) {
+                $this->releaseEvent($reservedEventId);
+            }
+            if ($e->statusCode() === 408 || $e->statusCode() === 429 || $e->statusCode() >= 500) {
+                $this->log('error', 'Paymos webhook temporary upstream API failure: ' . $e->getMessage());
+                return [
+                    'status' => 503,
+                    'body' => ['error' => 'temporary_failure'],
+                    'duplicate' => false,
+                ];
+            }
+            $this->log('warning', 'Paymos webhook upstream API rejection: ' . $e->getMessage());
+            return [
+                'status' => 502,
+                'body' => ['error' => 'upstream_api_error'],
+                'duplicate' => false,
+            ];
         } catch (\RuntimeException $e) {
             if ($reservedEventId !== null) {
                 $this->releaseEvent($reservedEventId);
@@ -172,10 +199,21 @@ final class CallbackProcessor
                     'duplicate' => false,
                 ];
             }
+            if (self::isTransientRuntimeFailure($e)) {
+                $this->log('error', 'Paymos webhook temporary transport or storage failure: ' . $e->getMessage());
+                return [
+                    'status' => 503,
+                    'body' => ['error' => 'temporary_failure'],
+                    'duplicate' => false,
+                ];
+            }
             $this->log('warning', 'Paymos webhook rejected: ' . $e->getMessage());
             return [
                 'status' => 400,
-                'body' => ['error' => 'processing_failed', 'reason' => $this->config->sanitizeMessage($e->getMessage())],
+                'body' => [
+                    'error' => 'processing_failed',
+                    'reason' => self::safeDomainErrorCode($e->getMessage()),
+                ],
                 'duplicate' => false,
             ];
         } catch (\Throwable $e) {
@@ -196,9 +234,9 @@ final class CallbackProcessor
      *
      * @param array<string, mixed> $invoice
      * @param array<string, mixed> $snapshot
-     * @param callable(string): (?array{id: string, amount: string, total?: string, currency: string, is_paid: bool}) $loadBillingInvoice
-     * @param callable(string, string, string, array<string, mixed>): void                                            $applyPayment
-     * @param callable(string, string, array<string, mixed>): void                                                    $recordNote
+     * @param callable(string): (?array{id: string, amount: string, total?: string, currency: string, status?: string, is_paid: bool, transaction_ids?: list<string>}) $loadBillingInvoice
+     * @param callable(string, string, string, array<string, mixed>): void                                                                                                $applyPayment
+     * @param callable(string, string, array<string, mixed>): void                                                                                                        $recordNote
      */
     public function applyTrustedInvoice(
         array $invoice,
@@ -235,9 +273,9 @@ final class CallbackProcessor
     }
 
     /**
-     * @param callable(string): (?array{id: string, amount: string, total?: string, currency: string, is_paid: bool}) $loadBillingInvoice
-     * @param callable(string, string, string, array<string, mixed>): void                                            $applyPayment
-     * @param callable(string, string, array<string, mixed>): void                                                    $recordNote
+     * @param callable(string): (?array{id: string, amount: string, total?: string, currency: string, status?: string, is_paid: bool, transaction_ids?: list<string>}) $loadBillingInvoice
+     * @param callable(string, string, string, array<string, mixed>): void                                                                                                $applyPayment
+     * @param callable(string, string, array<string, mixed>): void                                                                                                        $recordNote
      * @return array<string, mixed>
      */
     private function applyVerifiedEvent(
@@ -277,6 +315,8 @@ final class CallbackProcessor
         }
 
         // Reverse-verify terminal and paid_late events before trusting webhook state.
+        // Retain the live verified invoice so confirmed tx_hash is extracted authoritatively.
+        $verifiedInvoice = null;
         if ($reverseVerify && $this->requiresReverseVerify($action)) {
             $verification = (new InvoiceReverseVerifier($this->client($environment)))->verify($event, [
                 'invoice_id' => (string) $snapshot['paymos_invoice_id'],
@@ -296,137 +336,178 @@ final class CallbackProcessor
                 ]);
                 throw new \RuntimeException('Paymos reverse verification failed: ' . $verification->reason());
             }
+
+            $verifiedInvoice = $verification->invoice();
         }
 
-        // invoice.paid_late: note-only after terminal unpaid status — never credits or reopens the invoice.
-        if ($action === StatusMapper::ACTION_NOTE_PAID_LATE) {
-            $firstTime = $this->snapshots->markPaidLateNoted((string) $snapshot['external_order_id'], $event->id());
-            if ($firstTime) {
-                $recordNote(
-                    $platformRef,
-                    'Paymos: customer finished paying after the invoice closed (paid_late). Review manually before fulfilling or refunding. Invoice: '
-                    . $event->invoiceId(),
-                    [
-                        'event_id' => $event->id(),
-                        'invoice_id' => $event->invoiceId(),
-                        'paid_late_at' => $event->paidLateAt(),
-                        'severity' => 'warning',
-                    ]
-                );
+        // Serialize state reads, AmountGuard checks, native addPayment(), and snapshot updates
+        // per Paymenter invoice so concurrent webhooks and Reconciler cannot double-credit or downgrade.
+        return $this->snapshots->withInvoiceLock($platformRef, function () use (
+            $event,
+            $snapshot,
+            $action,
+            $platformRef,
+            $loadBillingInvoice,
+            $applyPayment,
+            $recordNote,
+            $fromCron,
+            $verifiedInvoice
+        ): array {
+            $freshSnapshot = $this->snapshots->findByExternalOrderId((string) $snapshot['external_order_id']) ?? $snapshot;
+            $freshRecordedStatus = (string) ($freshSnapshot['status'] ?? '');
+
+            if ($action !== StatusMapper::ACTION_NOTE_PAID_LATE && StatusMapper::isFinalStatus($freshRecordedStatus)) {
+                return [
+                    'ok' => true,
+                    'ignored' => true,
+                    'reason' => 'stale_after_final',
+                    'applied' => false,
+                ];
             }
 
-            return [
-                'ok' => true,
-                'action' => $action,
-                'paid_late_noted' => true,
-                'applied' => $firstTime,
-            ];
-        }
+            // invoice.paid_late: note-only after terminal unpaid status — never credits or reopens the invoice.
+            if ($action === StatusMapper::ACTION_NOTE_PAID_LATE) {
+                $firstTime = $this->snapshots->markPaidLateNoted((string) $freshSnapshot['external_order_id'], $event->id());
+                if ($firstTime) {
+                    $recordNote(
+                        $platformRef,
+                        'Paymos: customer finished paying after the invoice closed (paid_late). Review manually before fulfilling or refunding. Invoice: '
+                        . $event->invoiceId(),
+                        [
+                            'event_id' => $event->id(),
+                            'invoice_id' => $event->invoiceId(),
+                            'paid_late_at' => $event->paidLateAt(),
+                            'severity' => 'warning',
+                        ]
+                    );
+                }
 
-        $billingInvoice = $loadBillingInvoice($platformRef);
-        if (!is_array($billingInvoice)) {
-            if ($fromCron) {
-                $this->snapshots->updateStatusByExternalOrderId(
-                    (string) $snapshot['external_order_id'],
-                    SnapshotStore::STATUS_INVOICE_MISSING
-                );
-                return ['ok' => true, 'ignored' => true, 'reason' => 'billing_invoice_missing', 'applied' => false];
-            }
-            throw new \RuntimeException('Paymenter invoice was not found: ' . $platformRef);
-        }
-
-        // Roll-back & double-payment guard: an already-paid Paymenter invoice must never
-        // be downgraded or credited a second time.
-        if (!empty($billingInvoice['is_paid']) && self::isCompleteOrDowngrade($action)) {
-            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
-                return $this->recordPaymentOnPaidInvoice($event, $snapshot, $billingInvoice, $recordNote);
+                return [
+                    'ok' => true,
+                    'action' => $action,
+                    'paid_late_noted' => true,
+                    'applied' => $firstTime,
+                ];
             }
 
-            // Record what Paymos reported, not "paid": a later real payment must not look stale.
-            $observed = $event->status() !== '' ? $event->status() : $action;
-            $this->snapshots->updateStatusByExternalOrderId((string) $snapshot['external_order_id'], $observed);
-            $recordNote($platformRef, 'Paymos: ignored ' . $event->type() . ' because Paymenter invoice is already paid.', [
-                'event_id' => $event->id(),
-                'invoice_id' => $event->invoiceId(),
-            ]);
+            $billingInvoice = $loadBillingInvoice($platformRef);
+            if (!is_array($billingInvoice)) {
+                if ($fromCron) {
+                    $this->snapshots->updateStatusByExternalOrderId(
+                        (string) $freshSnapshot['external_order_id'],
+                        SnapshotStore::STATUS_INVOICE_MISSING
+                    );
+                    return ['ok' => true, 'ignored' => true, 'reason' => 'billing_invoice_missing', 'applied' => false];
+                }
+                throw new \RuntimeException('Paymenter invoice was not found: ' . $platformRef);
+            }
 
-            return [
-                'ok' => true,
-                'ignored' => true,
-                'reason' => 'already_paid',
-                'applied' => false,
-            ];
-        }
+            $billingStatus = isset($billingInvoice['status']) && is_scalar($billingInvoice['status'])
+                ? strtolower(trim((string) $billingInvoice['status']))
+                : (!empty($billingInvoice['is_paid']) ? 'paid' : 'pending');
+            $isPaid = !empty($billingInvoice['is_paid']) || $billingStatus === 'paid';
 
-        if ($action !== StatusMapper::ACTION_PAYMENT_COMPLETE) {
-            $nextStatus = $event->status() !== '' ? $event->status() : $action;
-            $this->snapshots->updateStatusByExternalOrderId((string) $snapshot['external_order_id'], $nextStatus);
-            if (in_array($action, [StatusMapper::ACTION_CANCEL_ORDER, StatusMapper::ACTION_FAIL_ORDER], true)) {
-                $recordNote($platformRef, 'Paymos invoice closed without full payment (' . $nextStatus . ').', [
+            // Roll-back & double-payment guard: an already-paid Paymenter invoice must never
+            // be downgraded or credited a second time.
+            if ($isPaid && self::isCompleteOrDowngrade($action)) {
+                if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
+                    return $this->recordPaymentOnPaidInvoice($event, $freshSnapshot, $billingInvoice, $recordNote, $verifiedInvoice);
+                }
+
+                // Record what Paymos reported, not "paid": a later real payment must not look stale.
+                $observed = $event->status() !== '' ? $event->status() : $action;
+                $this->snapshots->updateStatusByExternalOrderId((string) $freshSnapshot['external_order_id'], $observed);
+                $recordNote($platformRef, 'Paymos: ignored ' . $event->type() . ' because Paymenter invoice is already paid.', [
                     'event_id' => $event->id(),
                     'invoice_id' => $event->invoiceId(),
-                    'status' => $nextStatus,
                 ]);
+
+                return [
+                    'ok' => true,
+                    'ignored' => true,
+                    'reason' => 'already_paid',
+                    'applied' => false,
+                ];
             }
 
-            return [
-                'ok' => true,
-                'status' => $nextStatus,
-                'applied' => false,
-            ];
-        }
+            // Cancelled / draft / non-pending invoice guard: NEVER reopen or auto-provision
+            // a cancelled or draft Paymenter invoice when a late/concurrent Paymos payment arrives.
+            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE && $billingStatus !== '' && $billingStatus !== 'pending') {
+                return $this->recordPaymentOnUnpayableInvoice($event, $freshSnapshot, $billingStatus, $recordNote, $verifiedInvoice);
+            }
 
-        // AmountGuard triangulation: snapshot ↔ current Paymenter invoice ↔ webhook order.
-        $billingAmount = (string) ($billingInvoice['amount'] ?? '');
-        $billingCurrency = strtoupper(trim((string) ($billingInvoice['currency'] ?? '')));
+            if ($action !== StatusMapper::ACTION_PAYMENT_COMPLETE) {
+                $nextStatus = $event->status() !== '' ? $event->status() : $action;
+                $this->snapshots->updateStatusByExternalOrderId((string) $freshSnapshot['external_order_id'], $nextStatus);
+                if (in_array($action, [StatusMapper::ACTION_CANCEL_ORDER, StatusMapper::ACTION_FAIL_ORDER], true)) {
+                    $recordNote($platformRef, 'Paymos invoice closed without full payment (' . $nextStatus . ').', [
+                        'event_id' => $event->id(),
+                        'invoice_id' => $event->invoiceId(),
+                        'status' => $nextStatus,
+                    ]);
+                }
 
-        $safe = AmountGuard::isSafeToComplete(
-            $snapshot['amount'],
-            $snapshot['currency'],
-            $billingAmount,
-            $billingCurrency,
-            $event->orderAmount(),
-            $event->orderCurrency()
-        );
+                return [
+                    'ok' => true,
+                    'status' => $nextStatus,
+                    'applied' => false,
+                ];
+            }
 
-        if (!$safe) {
-            $summary = AmountGuard::mismatchSummary(
-                $snapshot['amount'],
-                $snapshot['currency'],
+            // AmountGuard triangulation: snapshot ↔ current Paymenter invoice ↔ webhook order.
+            $billingAmount = (string) ($billingInvoice['amount'] ?? '');
+            $billingCurrency = strtoupper(trim((string) ($billingInvoice['currency'] ?? '')));
+
+            $safe = AmountGuard::isSafeToComplete(
+                $freshSnapshot['amount'],
+                $freshSnapshot['currency'],
                 $billingAmount,
                 $billingCurrency,
                 $event->orderAmount(),
                 $event->orderCurrency()
             );
-            $recordNote($platformRef, 'Manual review: ' . $summary, [
-                'event_id' => $event->id(),
-                'invoice_id' => $event->invoiceId(),
-                'reason' => 'manual_review',
-                'severity' => 'warning',
-            ]);
-            throw new \RuntimeException('Paymos payment amount or currency mismatch requires manual review.');
-        }
 
-        $transactionId = self::extractTransactionId($event);
-        $creditAmount = AmountGuard::normalizeDecimal($snapshot['amount']);
-        if ($creditAmount === null) {
-            throw new \RuntimeException('Paymos snapshot amount is invalid.');
-        }
+            if (!$safe) {
+                $summary = AmountGuard::mismatchSummary(
+                    $freshSnapshot['amount'],
+                    $freshSnapshot['currency'],
+                    $billingAmount,
+                    $billingCurrency,
+                    $event->orderAmount(),
+                    $event->orderCurrency()
+                );
+                $recordNote($platformRef, 'Manual review: ' . $summary, [
+                    'event_id' => $event->id(),
+                    'invoice_id' => $event->invoiceId(),
+                    'reason' => 'manual_review',
+                    'severity' => 'warning',
+                ]);
+                throw new \RuntimeException('Paymos payment amount or currency mismatch requires manual review.');
+            }
 
-        $payload = $event->toArray();
-        $eventData = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : [];
+            $transactionId = self::extractTransactionId($event, $verifiedInvoice);
+            $creditAmount = AmountGuard::normalizeDecimal($freshSnapshot['amount']);
+            if ($creditAmount === null) {
+                throw new \RuntimeException('Paymos snapshot amount is invalid.');
+            }
 
-        $applyPayment($platformRef, $creditAmount, $transactionId, $eventData);
+            $payload = $event->toArray();
+            $eventData = is_array($verifiedInvoice) && $verifiedInvoice !== []
+                ? $verifiedInvoice
+                : (isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : []);
 
-        $finalStatus = $event->status() !== '' ? strtolower(trim($event->status())) : 'paid';
-        $this->snapshots->markCompleted((string) $snapshot['external_order_id'], $transactionId, $finalStatus);
+            $applyPayment($platformRef, $creditAmount, $transactionId, $eventData);
 
-        return [
-            'ok' => true,
-            'status' => $finalStatus,
-            'transaction_id' => $transactionId,
-            'applied' => true,
-        ];
+            $finalStatus = $event->status() !== '' ? strtolower(trim($event->status())) : 'paid';
+            $this->snapshots->markCompleted((string) $freshSnapshot['external_order_id'], $transactionId, $finalStatus);
+
+            return [
+                'ok' => true,
+                'status' => $finalStatus,
+                'transaction_id' => $transactionId,
+                'applied' => true,
+            ];
+        });
     }
 
     /**
@@ -438,11 +519,17 @@ final class CallbackProcessor
      * @param array<string, mixed>                               $snapshot
      * @param array<string, mixed>                               $billingInvoice
      * @param callable(string, string, array<string, mixed>): void $recordNote
+     * @param array<string, mixed>|null                          $verifiedInvoice
      * @return array<string, mixed>
      */
-    private function recordPaymentOnPaidInvoice(WebhookEvent $event, array $snapshot, array $billingInvoice, callable $recordNote): array
-    {
-        $transactionId = self::extractTransactionId($event);
+    private function recordPaymentOnPaidInvoice(
+        WebhookEvent $event,
+        array $snapshot,
+        array $billingInvoice,
+        callable $recordNote,
+        ?array $verifiedInvoice = null
+    ): array {
+        $transactionId = self::extractTransactionId($event, $verifiedInvoice);
         $finalStatus = $event->status() !== '' ? strtolower(trim($event->status())) : 'paid';
         $this->snapshots->markCompleted((string) $snapshot['external_order_id'], $transactionId, $finalStatus);
 
@@ -472,34 +559,165 @@ final class CallbackProcessor
     }
 
     /**
-     * Extract confirmed on-chain tx_hash from data.payment.transfers[], falling back to data.invoice_id.
+     * Paymenter invoice is not payable (e.g. cancelled or draft) when a Paymos payment completes.
+     * Never call ExtensionHelper::addPayment() (which would reopen a cancelled invoice or auto-provision
+     * a draft/cancelled service). Record the completed Paymos snapshot with transaction_id so the
+     * admin can refund the customer from the Paymos refunds panel, alert the admin, and return 200.
+     *
+     * @param array<string, mixed>                               $snapshot
+     * @param callable(string, string, array<string, mixed>): void $recordNote
+     * @param array<string, mixed>|null                          $verifiedInvoice
+     * @return array<string, mixed>
      */
-    public static function extractTransactionId(WebhookEvent $event): string
+    private function recordPaymentOnUnpayableInvoice(
+        WebhookEvent $event,
+        array $snapshot,
+        string $billingStatus,
+        callable $recordNote,
+        ?array $verifiedInvoice = null
+    ): array {
+        $transactionId = self::extractTransactionId($event, $verifiedInvoice);
+        $finalStatus = $event->status() !== '' ? strtolower(trim($event->status())) : 'paid';
+        $this->snapshots->markCompleted((string) $snapshot['external_order_id'], $transactionId, $finalStatus);
+
+        $recordNote(
+            (string) $snapshot['platform_ref'],
+            'Manual review: Paymos payment ' . $event->invoiceId() . ' (' . $transactionId
+            . ') arrived for an invoice with status "' . $billingStatus
+            . '". Payment was not applied so the invoice was not reopened; review or refund it in Paymos refunds.',
+            [
+                'event_id' => $event->id(),
+                'invoice_id' => $event->invoiceId(),
+                'invoice_status' => $billingStatus,
+                'reason' => 'invoice_not_payable',
+                'severity' => 'warning',
+            ]
+        );
+
+        return [
+            'ok' => true,
+            'ignored' => true,
+            'reason' => 'invoice_not_payable',
+            'invoice_status' => $billingStatus,
+            'status' => $finalStatus,
+            'transaction_id' => $transactionId,
+            'applied' => false,
+        ];
+    }
+
+    /**
+     * Extract confirmed on-chain tx_hash from verified invoice (preferentially) or webhook event
+     * data.payment.transfers[], falling back to invoice_id.
+     *
+     * @param array<string, mixed>|null $verifiedInvoice
+     */
+    public static function extractTransactionId(WebhookEvent $event, ?array $verifiedInvoice = null): string
     {
-        $payload = $event->toArray();
-        $transfers = $payload['data']['payment']['transfers'] ?? null;
-        if (is_array($transfers)) {
-            $lastConfirmed = '';
-            foreach ($transfers as $transfer) {
-                if (!is_array($transfer)) {
-                    continue;
-                }
-                $status = strtolower(trim((string) ($transfer['status'] ?? '')));
-                $txHash = isset($transfer['tx_hash']) && is_scalar($transfer['tx_hash'])
-                    ? trim((string) $transfer['tx_hash'])
-                    : '';
-                if ($status === 'confirmed' && $txHash !== '') {
-                    $lastConfirmed = $txHash;
-                }
+        if (is_array($verifiedInvoice)) {
+            $verifiedHash = self::extractConfirmedTransferHash($verifiedInvoice['payment']['transfers'] ?? null);
+            if ($verifiedHash !== '') {
+                return $verifiedHash;
             }
-            if ($lastConfirmed !== '') {
-                return $lastConfirmed;
+        }
+
+        $payload = $event->toArray();
+        $eventHash = self::extractConfirmedTransferHash($payload['data']['payment']['transfers'] ?? null);
+        if ($eventHash !== '') {
+            return $eventHash;
+        }
+
+        if (is_array($verifiedInvoice) && isset($verifiedInvoice['invoice_id']) && is_scalar($verifiedInvoice['invoice_id'])) {
+            $verifiedId = trim((string) $verifiedInvoice['invoice_id']);
+            if ($verifiedId !== '') {
+                return $verifiedId;
             }
         }
 
         $invoiceId = $event->invoiceId();
 
         return $invoiceId !== '' ? $invoiceId : $event->id();
+    }
+
+    private static function extractConfirmedTransferHash(mixed $transfers): string
+    {
+        if (!is_array($transfers)) {
+            return '';
+        }
+
+        $lastConfirmed = '';
+        foreach ($transfers as $transfer) {
+            if (!is_array($transfer)) {
+                continue;
+            }
+            $status = strtolower(trim((string) ($transfer['status'] ?? '')));
+            $txHash = isset($transfer['tx_hash']) && is_scalar($transfer['tx_hash'])
+                ? trim((string) $transfer['tx_hash'])
+                : '';
+            if ($status === 'confirmed' && $txHash !== '') {
+                $lastConfirmed = $txHash;
+            }
+        }
+
+        return $lastConfirmed;
+    }
+
+    private static function isTransientRuntimeFailure(\RuntimeException $e): bool
+    {
+        if ($e->getPrevious() instanceof \PDOException) {
+            return true;
+        }
+
+        $msg = $e->getMessage();
+        foreach ([
+            'Paymos HTTP error:',
+            'Unable to initialize cURL',
+            'default transport requires ext-curl',
+            'Paymos database ',
+            'Failed to prepare Paymos database',
+            'Failed to initialize Paymos database',
+            'Failed to inspect Paymos database',
+            'Failed to start Paymos database',
+            'Failed to create Paymos database',
+            'Laravel DB ',
+            'SQLSTATE[',
+            'MySQL server has gone away',
+        ] as $prefix) {
+            if (str_contains($msg, $prefix)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static function safeDomainErrorCode(string $message): string
+    {
+        $map = [
+            'Paymos Paymenter invoice snapshot was not found.' => 'snapshot_not_found',
+            'Paymos payment amount or currency mismatch requires manual review.' => 'amount_or_currency_mismatch',
+            'Paymos snapshot amount is invalid.' => 'invalid_snapshot_amount',
+            'Sandbox webhook payload is not marked as test.' => 'environment_mismatch',
+            'Live webhook payload is marked as test.' => 'environment_mismatch',
+            'Paymos event environment does not match Paymenter invoice snapshot.' => 'snapshot_mismatch',
+            'Paymos event project does not match Paymenter invoice snapshot.' => 'snapshot_mismatch',
+            'Paymos event external order id does not match Paymenter invoice snapshot.' => 'snapshot_mismatch',
+            'Paymos event invoice id does not match Paymenter invoice snapshot.' => 'snapshot_mismatch',
+            'Webhook event reservation could not be committed.' => 'event_commit_failed',
+            'refund_callback_scope_missing' => 'refund_callback_scope_missing',
+            'refund_callback_scope_conflict' => 'refund_callback_scope_conflict',
+            'refund_external_scope_conflict' => 'refund_external_scope_conflict',
+        ];
+        if (isset($map[$message])) {
+            return $map[$message];
+        }
+        if (str_starts_with($message, 'Paymos reverse verification failed:')) {
+            return 'reverse_verification_failed';
+        }
+        if (str_starts_with($message, 'Paymenter invoice was not found:')) {
+            return 'billing_invoice_not_found';
+        }
+
+        return 'processing_failed';
     }
 
     private function assertPayloadEnvironment(WebhookEvent $event, string $environment): void

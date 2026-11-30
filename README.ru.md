@@ -17,11 +17,11 @@
 - URL панели по **HTTPS** (`APP_URL`) — подключение по незашифрованному HTTP отклоняется
 - Аккаунт Paymos с выбранным целевым проектом в личном кабинете Paymos
 
-Запускать Composer на сервере Paymenter не нужно: релизный архив уже включает `paymos/php-sdk` по пути `Paymos/vendor/paymos/php-sdk/`. Интерфейс админки и тексты оплаты поставляются на 6 языках: английском (`en`), русском (`ru`), немецком (`de`), испанском (`es`), турецком (`tr`) и упрощённом китайском (`zh-Hans`).
+Запускать Composer на сервере Paymenter не нужно: релизный архив уже включает `paymos/php-sdk` (`^1.12.0`) по пути `Paymos/vendor/paymos/php-sdk/` и подключает собственный автозагрузчик с приоритетом, чтобы старая версия SDK из корневого `vendor/` Paymenter не перекрывала его. Интерфейс админки и тексты оплаты поставляются на 6 языках: английском (`en`), русском (`ru`), немецком (`de`), испанском (`es`), турецком (`tr`) и упрощённом китайском (`zh-Hans`).
 
 ## Установка и подключение
 
-1. Скачайте актуальный архив `paymos-paymenter.zip` со страницы [GitHub Releases](https://github.com/Paymos-labs/paymenter/releases/latest).
+1. Скачайте актуальный архив `paymos-paymenter-vX.Y.Z.zip` со страницы [GitHub Releases](https://github.com/Paymos-labs/paymenter/releases/latest).
 2. Распакуйте архив в каталог `extensions/Gateways/` вашего Paymenter так, чтобы получилась следующая структура:
 
    ```text

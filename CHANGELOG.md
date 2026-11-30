@@ -8,6 +8,12 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.0.10] - 2026-11-30
+
+- fix(plugins): harden all 12 CMS plugins, SDKs, and WordPress live CI gate to 10/10
+- chore: bundle Paymos PHP SDK v1.13.2
+- chore: rebuild canonical CMS package
+
 ## [1.0.9] - 2026-11-29
 
 - chore: bundle Paymos PHP SDK v1.13.1
