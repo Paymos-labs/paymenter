@@ -3030,11 +3030,19 @@ namespace PaymenterPaymosTests {
         assertTrue($pgsqlDriver->acquireNamedLock('test-lock'), 'PostgreSQL pg_try_advisory_lock must succeed.');
     }
 
-    // ── 9. Six Native Locales, Docs, Composer & Zero-Leak audit ───────────────
-    function testSixNativeLocalesAndPackageConformance(): void
+    // ── 9. Native Locales, Docs, Composer & Zero-Leak audit ───────────────────
+    function testNativeLocalesAndPackageConformance(): void
     {
+        $root = dirname(__DIR__);
         $locales = Translation::supportedLocales();
-        assertSame(['en', 'ru', 'de', 'es', 'tr', 'zh-Hans'], $locales, 'Must ship exact 6 canonical locales.');
+        $diskFiles = glob($root . '/lang/*.php');
+        assertTrue(is_array($diskFiles) && count($diskFiles) > 0, 'Expected locale catalog files in lang/.');
+        $diskLocales = array_map(static fn (string $p): string => basename($p, '.php'), $diskFiles);
+        sort($diskLocales);
+        $sortedLocales = $locales;
+        sort($sortedLocales);
+        assertSame($diskLocales, $sortedLocales, 'Translation::supportedLocales() must match shipped lang/*.php catalogs.');
+        assertTrue(in_array('en', $locales, true), 'en must be in supportedLocales().');
 
         $enCatalog = Translation::catalog('en');
         $enKeys = array_keys($enCatalog);
@@ -3069,9 +3077,9 @@ namespace PaymenterPaymosTests {
         assertSame('zh-Hans', Translation::resolveLocale('zh_CN'), 'zh_CN must resolve to zh-Hans.');
         assertSame('ru', Translation::resolveLocale('ru_RU'), 'ru_RU must resolve to ru.');
         assertSame('de', Translation::resolveLocale('de-DE'), 'de-DE must resolve to de.');
+        assertSame('en', Translation::resolveLocale('qaa'), 'Unknown private-use locale qaa must fall back to en.');
 
         // Composer, README, CHANGELOG, LICENSE & zero-leak checks
-        $root = dirname(__DIR__);
         $composer = json_decode((string) file_get_contents($root . '/composer.json'), true);
         assertSame('>=8.2', $composer['require']['php'] ?? null, 'composer.json must require PHP >=8.2.');
         assertSame('^1.12.0', $composer['require']['paymos/php-sdk'] ?? null, 'composer.json must require paymos/php-sdk ^1.12.0.');
@@ -5047,7 +5055,7 @@ PHP;
         'reconciler_24h_sweep_and_600s_throttle' => __NAMESPACE__ . '\\testReconciler24hSweepAnd600sThrottle',
         'refunds_async_safe_projection_discovery_and_rejects' => __NAMESPACE__ . '\\testRefundsAsyncSafeProjectionDiscoveryAndRejects',
         'pdo_db_driver_transaction_and_dialect_safety' => __NAMESPACE__ . '\\testPdoDbDriverTransactionAndDialectSafety',
-        'six_native_locales_and_package_conformance' => __NAMESPACE__ . '\\testSixNativeLocalesAndPackageConformance',
+        'native_locales_and_package_conformance' => __NAMESPACE__ . '\\testNativeLocalesAndPackageConformance',
         'paymenter_v15_fallback_refund_projection' => __NAMESPACE__ . '\\testPaymenterV15FallbackRefundProjection',
         'real_sqlite_pdo_driver_and_cross_process_flock' => __NAMESPACE__ . '\\testRealSqlitePdoDriverAndCrossProcessFlock',
         'postgres_advisory_lock_keys_and_mysql_64_char_limit' => __NAMESPACE__ . '\\testPostgresAdvisoryLockKeysAndMysql64CharLimit',
