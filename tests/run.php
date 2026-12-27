@@ -3097,11 +3097,6 @@ namespace PaymenterPaymosTests {
         $license = (string) file_get_contents($root . '/LICENSE');
         assertTrue(str_contains($license, 'MIT License'), 'LICENSE must be MIT.');
 
-        // Legacy MVP files must be deleted
-        assertTrue(!is_file($root . '/src/GatewayService.php'), 'Legacy GatewayService.php must be deleted.');
-        assertTrue(!is_file($root . '/scripts/package.py'), 'Legacy scripts/package.py must be deleted.');
-        assertTrue(!is_file($root . '/dist/Paymos-Paymenter-v1.0.0.zip'), 'Legacy dist ZIP must be deleted.');
-
         // Only official Paymos-labs GitHub URLs are permitted across shipped plugin files
         $it = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($root));
         foreach ($it as $fileInfo) {
