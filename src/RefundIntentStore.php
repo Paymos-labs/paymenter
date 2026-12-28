@@ -636,12 +636,18 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
         return $out;
     }
 
-    public function assertNoExternalReview(string $paymentKey): void
+    public function assertNoExternalReview(string $paymentKey, ?string $activeInvoiceId = null): void
     {
+        $activeInvoiceId = $activeInvoiceId !== null ? trim($activeInvoiceId) : '';
         foreach ($this->externalObservations($paymentKey) as $row) {
-            if (!empty($row['review_reason'])) {
-                throw new \RuntimeException((string) $row['review_reason']);
+            if (empty($row['review_reason'])) {
+                continue;
             }
+            $obsInvoiceId = trim((string) ($row['observation']['invoice_id'] ?? ''));
+            if ($activeInvoiceId !== '' && $obsInvoiceId !== '' && $obsInvoiceId !== $activeInvoiceId) {
+                continue;
+            }
+            throw new \RuntimeException((string) $row['review_reason']);
         }
     }
 

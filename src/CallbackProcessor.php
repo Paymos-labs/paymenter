@@ -11,6 +11,7 @@ use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
 use Paymos\Exception\TimestampSkewException;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Webhook\CommitAwareEventStoreInterface;
@@ -293,6 +294,23 @@ final class CallbackProcessor
             $snapshot = $this->snapshots->findByPaymosInvoiceId($event->invoiceId());
         }
         if ($snapshot === null) {
+            if (!EnvironmentGuard::isSettlementAllowed($environment, $this->config->environment())) {
+                $note = EnvironmentGuard::mismatchNote($event->invoiceId(), $environment, $this->config->environment());
+                $this->log('warning', 'Paymos ignored webhook for unmatched snapshot from inactive environment.', [
+                    'invoice_id' => $event->invoiceId(),
+                    'attempt_environment' => $environment,
+                    'active_environment' => $this->config->environment(),
+                    'event_type' => $event->type(),
+                ]);
+                return [
+                    'ok' => true,
+                    'ignored' => true,
+                    'status' => 'environment_mismatch',
+                    'reason' => 'environment_mismatch',
+                    'applied' => false,
+                    'message' => $note,
+                ];
+            }
             throw new \RuntimeException('Paymos Paymenter invoice snapshot was not found.');
         }
 
@@ -301,6 +319,36 @@ final class CallbackProcessor
         $action = StatusMapper::invoiceAction($event->type(), $event->status());
         $platformRef = (string) $snapshot['platform_ref'];
         $recordedStatus = (string) ($snapshot['status'] ?? '');
+
+        $activeEnvironment = $this->config->environment();
+        $snapshotEnvironment = (string) ($snapshot['environment'] ?? '');
+        if (
+            !EnvironmentGuard::isSettlementAllowed($environment, $activeEnvironment)
+            || !EnvironmentGuard::isSettlementAllowed($snapshotEnvironment, $activeEnvironment)
+        ) {
+            return $this->snapshots->withInvoiceLock($platformRef, function () use (
+                $event,
+                $snapshot,
+                $environment,
+                $activeEnvironment,
+                $action,
+                $platformRef,
+                $recordNote,
+                $fromCron
+            ): array {
+                $freshSnapshot = $this->snapshots->findByExternalOrderId((string) $snapshot['external_order_id']) ?? $snapshot;
+                return $this->handleEnvironmentMismatch(
+                    $event,
+                    $freshSnapshot,
+                    $environment,
+                    $activeEnvironment,
+                    $action,
+                    $platformRef,
+                    $recordNote,
+                    $fromCron
+                );
+            });
+        }
 
         // Stale-after-final guard (checked BEFORE reverse-verify for everything except paid_late):
         // nothing leaves a terminal status on the server, so late out-of-order events for a finalized
@@ -344,6 +392,7 @@ final class CallbackProcessor
         // per Paymenter invoice so concurrent webhooks and Reconciler cannot double-credit or downgrade.
         return $this->snapshots->withInvoiceLock($platformRef, function () use (
             $event,
+            $environment,
             $snapshot,
             $action,
             $platformRef,
@@ -355,6 +404,23 @@ final class CallbackProcessor
         ): array {
             $freshSnapshot = $this->snapshots->findByExternalOrderId((string) $snapshot['external_order_id']) ?? $snapshot;
             $freshRecordedStatus = (string) ($freshSnapshot['status'] ?? '');
+
+            $activeEnvironment = $this->config->environment();
+            if (
+                !EnvironmentGuard::isSettlementAllowed($environment, $activeEnvironment)
+                || !EnvironmentGuard::isSettlementAllowed((string) ($freshSnapshot['environment'] ?? ''), $activeEnvironment)
+            ) {
+                return $this->handleEnvironmentMismatch(
+                    $event,
+                    $freshSnapshot,
+                    $environment,
+                    $activeEnvironment,
+                    $action,
+                    $platformRef,
+                    $recordNote,
+                    $fromCron
+                );
+            }
 
             if ($action !== StatusMapper::ACTION_NOTE_PAID_LATE && StatusMapper::isFinalStatus($freshRecordedStatus)) {
                 return [
@@ -508,6 +574,82 @@ final class CallbackProcessor
                 'applied' => true,
             ];
         });
+    }
+
+    /**
+     * Hold or ignore events whose verified environment does not match the active gateway mode.
+     *
+     * @param array<string, mixed>                                 $snapshot
+     * @param callable(string, string, array<string, mixed>): void $recordNote
+     * @return array<string, mixed>
+     */
+    private function handleEnvironmentMismatch(
+        WebhookEvent $event,
+        array $snapshot,
+        string $attemptEnvironment,
+        string $activeEnvironment,
+        string $action,
+        string $platformRef,
+        callable $recordNote,
+        bool $fromCron
+    ): array {
+        $invoiceId = $event->invoiceId() !== ''
+            ? $event->invoiceId()
+            : (string) ($snapshot['paymos_invoice_id'] ?? '');
+        $note = EnvironmentGuard::mismatchNote($invoiceId, $attemptEnvironment, $activeEnvironment);
+
+        if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
+            $externalOrderId = (string) ($snapshot['external_order_id'] ?? '');
+            $markerKey = 'paymos_env_mismatch_' . EnvironmentGuard::normalize($attemptEnvironment) . '_' . EnvironmentGuard::normalize($activeEnvironment);
+            $markers = $this->snapshots->readRefundMarkers($snapshot);
+            if (!isset($markers[$markerKey])) {
+                if ($externalOrderId !== '') {
+                    $this->snapshots->recordRefundMarker($externalOrderId, $markerKey, [
+                        'kind' => 'environment_mismatch',
+                        'attempt_environment' => EnvironmentGuard::normalize($attemptEnvironment),
+                        'active_environment' => EnvironmentGuard::normalize($activeEnvironment),
+                        'invoice_id' => $invoiceId,
+                    ]);
+                }
+                $recordNote($platformRef, $note, [
+                    'event_id' => $event->id(),
+                    'invoice_id' => $invoiceId,
+                    'attempt_environment' => $attemptEnvironment,
+                    'active_environment' => $activeEnvironment,
+                    'reason' => 'environment_mismatch',
+                    'severity' => 'warning',
+                    'from_cron' => $fromCron,
+                ]);
+            }
+
+            return [
+                'ok' => true,
+                'ignored' => true,
+                'status' => 'environment_mismatch',
+                'reason' => 'environment_mismatch',
+                'manual_review' => true,
+                'applied' => false,
+                'message' => $note,
+            ];
+        }
+
+        $this->log('warning', 'Paymos ignored non-settlement event from inactive environment.', [
+            'invoice_id' => $invoiceId,
+            'platform_ref' => $platformRef,
+            'attempt_environment' => $attemptEnvironment,
+            'active_environment' => $activeEnvironment,
+            'event_type' => $event->type(),
+            'from_cron' => $fromCron,
+        ]);
+
+        return [
+            'ok' => true,
+            'ignored' => true,
+            'status' => 'environment_mismatch',
+            'reason' => 'environment_mismatch',
+            'applied' => false,
+            'message' => $note,
+        ];
     }
 
     /**
@@ -698,6 +840,7 @@ final class CallbackProcessor
             'Paymos snapshot amount is invalid.' => 'invalid_snapshot_amount',
             'Sandbox webhook payload is not marked as test.' => 'environment_mismatch',
             'Live webhook payload is marked as test.' => 'environment_mismatch',
+            'Paymos webhook payload is_test does not match verified environment.' => 'environment_mismatch',
             'Paymos event environment does not match Paymenter invoice snapshot.' => 'snapshot_mismatch',
             'Paymos event project does not match Paymenter invoice snapshot.' => 'snapshot_mismatch',
             'Paymos event external order id does not match Paymenter invoice snapshot.' => 'snapshot_mismatch',
@@ -722,15 +865,12 @@ final class CallbackProcessor
 
     private function assertPayloadEnvironment(WebhookEvent $event, string $environment): void
     {
-        $isTest = $event->isTest();
-        if ($isTest === null) {
-            return;
-        }
-        if ($environment === Config::ENV_SANDBOX && $isTest !== true) {
-            throw new \RuntimeException('Sandbox webhook payload is not marked as test.');
-        }
-        if ($environment === Config::ENV_LIVE && $isTest !== false) {
-            throw new \RuntimeException('Live webhook payload is marked as test.');
+        $payload = $event->toArray();
+        $data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : [];
+        $rawIsTest = array_key_exists('is_test', $data) ? $data['is_test'] : null;
+
+        if (!EnvironmentGuard::matchesIsTest($rawIsTest, $environment)) {
+            throw new \RuntimeException('Paymos webhook payload is_test does not match verified environment.');
         }
     }
 

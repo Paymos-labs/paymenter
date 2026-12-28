@@ -2256,7 +2256,7 @@ namespace PaymenterPaymosTests {
             'order' => ['external_id' => 'paymenter_402_0', 'amount' => '50', 'currency' => 'USD'],
         ];
         $mismatchTransport = new MockTransport([jsonResponse(200, $mismatchApi)]);
-        $mismatchGw = makeGateway(['mode' => 'live'], $db, $mismatchTransport, $clock); // Notice live mode still verifies sandbox webhook!
+        $mismatchGw = makeGateway(['mode' => 'sandbox'], $db, $mismatchTransport, $clock);
         $mismatchGw->getSnapshotStore()->save([
             'external_order_id' => 'paymenter_402_0',
             'paymos_invoice_id' => 'inv_wh_402',
@@ -5020,6 +5020,397 @@ PHP;
         }
     }
 
+    function testEnvironmentIsolationAndExternalSandboxRefund(): void
+    {
+        resetGlobals();
+        $now = 1700950000;
+        $clock = static function () use (&$now): int {
+            return $now;
+        };
+
+        $db = new InMemoryDbDriver();
+        $failTransport = new class implements TransportInterface {
+            public int $calls = 0;
+            public function request($method, $url, array $headers, $body, $timeoutSeconds): HttpResponse
+            {
+                $this->calls++;
+                throw new \RuntimeException('Unexpected HTTP request for mismatched environment: ' . $url);
+            }
+        };
+
+        // 1. Sandbox invoice created in sandbox, then gateway switched to LIVE.
+        $inv740 = new Invoice(740, '100.00', 'USD', 'pending', 42);
+        Invoice::put($inv740);
+        $liveGw = makeGateway(['mode' => 'live'], $db, $failTransport, $clock);
+        $liveGw->getSnapshotStore()->save([
+            'external_order_id' => 'paymenter_740_0',
+            'paymos_invoice_id' => 'inv_sbx_740',
+            'platform_ref' => '740',
+            'amount' => '100',
+            'currency' => 'USD',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_paymenter_sandbox_001',
+            'payment_url' => 'https://checkout.paymos.io/inv_sbx_740',
+            'status' => 'awaiting_payment',
+            'renewal_attempt' => 0,
+            'created_at' => $now - 120,
+        ]);
+
+        // Non-terminal sandbox webhook while live -> HTTP 200 environment_mismatch, no status mutation, no payment
+        $confPayload = json_encode([
+            'event_id' => 'evt_sbx_live_conf_740',
+            'event_type' => 'invoice.confirming',
+            'version' => 1,
+            'occurred_at' => $now,
+            'data' => [
+                'invoice_id' => 'inv_sbx_740',
+                'project_id' => 'prj_paymenter_sandbox_001',
+                'status' => 'confirming',
+                'is_test' => true,
+                'order' => ['external_id' => 'paymenter_740_0', 'amount' => '100', 'currency' => 'USD'],
+            ],
+        ], JSON_UNESCAPED_SLASHES);
+        $confResp = $liveGw->webhook(new Request($confPayload, ['X-Webhook-Signature' => signWebhook('whsec_paymenter_sandbox_001', $now, $confPayload)]));
+        assertSame(200, $confResp['status'], 'Non-terminal cross-env webhook must return non-5xx 200.');
+        assertSame('environment_mismatch', $confResp['body']['reason'] ?? null, 'Non-terminal cross-env webhook reason must be environment_mismatch.');
+        assertSame('pending', $inv740->status, 'Invoice 740 must remain pending after non-terminal cross-env webhook.');
+        assertSame(0, count(ExtensionHelper::$payments), 'No payment must be recorded for non-terminal cross-env webhook.');
+        assertSame('awaiting_payment', $liveGw->getSnapshotStore()->findByExternalOrderId('paymenter_740_0')['status'], 'Snapshot status must stay awaiting_payment on non-terminal mismatch.');
+        assertSame(0, count($liveGw->getRecordedNotes()), 'Non-terminal cross-env webhook must not spam manual-review notes.');
+
+        // Paid sandbox webhook while live -> HTTP 200 environment_mismatch, NO addPayment, idempotent manual-review note
+        $paidSbxPayload = json_encode([
+            'event_id' => 'evt_sbx_live_paid_740',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => $now,
+            'data' => [
+                'invoice_id' => 'inv_sbx_740',
+                'project_id' => 'prj_paymenter_sandbox_001',
+                'status' => 'paid',
+                'is_test' => true,
+                'order' => ['external_id' => 'paymenter_740_0', 'amount' => '100', 'currency' => 'USD'],
+                'payment' => ['transfers' => [['status' => 'confirmed', 'tx_hash' => '0xsbx_740']]],
+            ],
+        ], JSON_UNESCAPED_SLASHES);
+        $paidSbxResp = $liveGw->webhook(new Request($paidSbxPayload, ['X-Webhook-Signature' => signWebhook('whsec_paymenter_sandbox_001', $now, $paidSbxPayload)]));
+        assertSame(200, $paidSbxResp['status'], 'Paid cross-env webhook must return non-5xx 200.');
+        assertSame('environment_mismatch', $paidSbxResp['body']['reason'] ?? null, 'Paid cross-env webhook reason must be environment_mismatch.');
+        assertSame(false, $paidSbxResp['body']['applied'] ?? null, 'Paid cross-env webhook must not mark applied=true.');
+        assertSame('pending', $inv740->status, 'Sandbox paid webhook in live mode must NOT mark live invoice paid.');
+        assertSame(0, count(ExtensionHelper::$payments), 'ExtensionHelper::addPayment must NEVER be called for sandbox in live.');
+        assertSame(true, (new PdoEventStore($db, $clock))->isCommitted('evt_sbx_live_paid_740'), 'Mismatch commits dedup to avoid retry storm.');
+        assertSame(1, count($liveGw->getRecordedNotes()), 'Paid cross-env mismatch must record one manual-review note.');
+        assertTrue(str_contains($liveGw->getRecordedNotes()[0]['note'], 'inv_sbx_740'), 'Manual-review note must include invoice_id.');
+        assertTrue(str_contains($liveGw->getRecordedNotes()[0]['note'], 'sandbox'), 'Manual-review note must include attempt environment.');
+        assertTrue(str_contains($liveGw->getRecordedNotes()[0]['note'], 'live'), 'Manual-review note must include active environment.');
+
+        // Repeat with another paid event_id (paid_over) must keep manual-review note idempotent
+        $paidOverPayload = json_encode([
+            'event_id' => 'evt_sbx_live_paid_over_740',
+            'event_type' => 'invoice.paid_over',
+            'version' => 1,
+            'occurred_at' => $now,
+            'data' => [
+                'invoice_id' => 'inv_sbx_740',
+                'project_id' => 'prj_paymenter_sandbox_001',
+                'status' => 'paid_over',
+                'is_test' => true,
+                'order' => ['external_id' => 'paymenter_740_0', 'amount' => '100', 'currency' => 'USD'],
+            ],
+        ], JSON_UNESCAPED_SLASHES);
+        $paidOverResp = $liveGw->webhook(new Request($paidOverPayload, ['X-Webhook-Signature' => signWebhook('whsec_paymenter_sandbox_001', $now, $paidOverPayload)]));
+        assertSame(200, $paidOverResp['status'], 'Repeat paid_over mismatch must return 200.');
+        assertSame(0, count(ExtensionHelper::$payments), 'Repeat paid_over mismatch must not add payment.');
+        assertSame(1, count($liveGw->getRecordedNotes()), 'Manual-review mismatch note must stay idempotent.');
+
+        // Reconciler in live mode MUST skip sandbox open row without API call or settlement
+        $recLiveGw = makeGateway(['mode' => 'live'], $db, new class implements TransportInterface {
+            public int $invoiceCalls = 0;
+            public function request($method, $url, array $headers, $body, $timeoutSeconds): HttpResponse
+            {
+                if (str_contains($url, '/v1/invoices/')) {
+                    $this->invoiceCalls++;
+                    throw new \RuntimeException('Reconciler must not poll inactive-env invoice: ' . $url);
+                }
+                return jsonResponse(200, ['items' => [], 'next_cursor' => null]);
+            }
+        }, $clock);
+        $recRes = $recLiveGw->runScheduledReconciliation(true);
+        assertSame(0, $recRes['invoices'], 'Reconciler in live mode must not settle sandbox invoice.');
+        assertSame('pending', $inv740->status, 'Invoice 740 must remain pending after reconciler sweep.');
+        assertSame(0, count(ExtensionHelper::$payments), 'Reconciler must not add payments for sandbox row.');
+
+        // 2. Live invoice paid while gateway temporarily in SANDBOX -> held, never auto-completed or failed/cancelled
+        $inv741 = new Invoice(741, '80.00', 'USD', 'pending', 42);
+        Invoice::put($inv741);
+        $sbxGw = makeGateway(['mode' => 'sandbox'], $db, $failTransport, $clock);
+        $sbxGw->getSnapshotStore()->save([
+            'external_order_id' => 'paymenter_741_0',
+            'paymos_invoice_id' => 'inv_live_741',
+            'platform_ref' => '741',
+            'amount' => '80',
+            'currency' => 'USD',
+            'environment' => 'live',
+            'project_id' => 'prj_paymenter_live_001',
+            'payment_url' => 'https://checkout.paymos.io/inv_live_741',
+            'status' => 'awaiting_payment',
+            'renewal_attempt' => 0,
+            'created_at' => $now - 60,
+        ]);
+        $liveInSbxPayload = json_encode([
+            'event_id' => 'evt_live_sbx_paid_741',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => $now,
+            'data' => [
+                'invoice_id' => 'inv_live_741',
+                'project_id' => 'prj_paymenter_live_001',
+                'status' => 'paid',
+                'is_test' => false,
+                'order' => ['external_id' => 'paymenter_741_0', 'amount' => '80', 'currency' => 'USD'],
+            ],
+        ], JSON_UNESCAPED_SLASHES);
+        $liveInSbxResp = $sbxGw->webhook(new Request($liveInSbxPayload, ['X-Webhook-Signature' => signWebhook('whsec_paymenter_live_001', $now, $liveInSbxPayload)]));
+        assertSame(200, $liveInSbxResp['status'], 'Live-in-sandbox webhook must return 200.');
+        assertSame('environment_mismatch', $liveInSbxResp['body']['reason'] ?? null, 'Live-in-sandbox webhook reason must be environment_mismatch.');
+        assertSame('pending', $inv741->status, 'Live invoice must stay pending (not paid or cancelled) while active mode is sandbox.');
+        assertSame(0, count(ExtensionHelper::$payments), 'Live-in-sandbox must not auto-add payment.');
+        assertSame(1, count($sbxGw->getRecordedNotes()), 'Live-in-sandbox must record one manual-review note.');
+
+        // 3. Strict boolean is_test: null, omitted, string, int -> HTTP 400 fail-closed
+        foreach (['null' => ['is_test' => null], 'omitted' => [], 'str' => ['is_test' => 'false'], 'int' => ['is_test' => 0]] as $label => $override) {
+            $data = [
+                'invoice_id' => 'inv_live_741',
+                'project_id' => 'prj_paymenter_live_001',
+                'status' => 'paid',
+                'order' => ['external_id' => 'paymenter_741_0', 'amount' => '80', 'currency' => 'USD'],
+            ];
+            if (array_key_exists('is_test', $override)) {
+                $data['is_test'] = $override['is_test'];
+            }
+            $badPayload = json_encode([
+                'event_id' => 'evt_bad_istest_' . $label,
+                'event_type' => 'invoice.paid',
+                'version' => 1,
+                'occurred_at' => $now,
+                'data' => $data,
+            ], JSON_UNESCAPED_SLASHES);
+            $badResp = $liveGw->webhook(new Request($badPayload, ['X-Webhook-Signature' => signWebhook('whsec_paymenter_live_001', $now, $badPayload)]));
+            assertSame(400, $badResp['status'], 'Strict boolean is_test must reject ' . $label);
+            assertSame(0, count(ExtensionHelper::$payments), 'Rejected is_test must not record payments.');
+            assertSame(false, (new PdoEventStore($db, $clock))->isCommitted('evt_bad_istest_' . $label), 'Rejected is_test must not commit dedup event.');
+        }
+
+        // 4. External sandbox full-refund isolation (Contract 3):
+        //    Paymenter invoice #750 has BOTH an earlier sandbox paid snapshot AND a live paid snapshot + live InvoiceTransaction.
+        $inv750 = new Invoice(750, '120.00', 'USD', 'paid', 42);
+        $inv750->remaining = '0';
+        $liveTx750 = new InvoiceTransaction(7501, 750, '0xlive_tx_750', '120.00');
+        $inv750->transactions = [$liveTx750];
+        Invoice::put($inv750);
+
+        $extDb = new InMemoryDbDriver();
+        $extTransport = new class implements TransportInterface {
+            public function request($method, $url, array $headers, $body, $timeoutSeconds): HttpResponse
+            {
+                $path = (string) parse_url($url, PHP_URL_PATH);
+                if ($method === 'GET' && $path === '/v1/refunds/wd_sbx_ext_750') {
+                    return jsonResponse(200, [
+                        'withdrawal_id' => 'wd_sbx_ext_750',
+                        'invoice_id' => 'inv_sbx_750',
+                        'project_id' => 'prj_paymenter_sandbox_001',
+                        'mode' => 'full',
+                        'external_order_id' => 'dash_sbx_750',
+                        'status' => 'completed',
+                        'amount' => '120',
+                        'currency' => 'USDT',
+                        'network' => 'TRON',
+                        'first_sender' => 'TSbxSender750',
+                        'is_test' => true,
+                    ]);
+                }
+                if ($method === 'GET' && $path === '/v1/invoices/inv_sbx_750') {
+                    return jsonResponse(200, [
+                        'invoice_id' => 'inv_sbx_750',
+                        'project_id' => 'prj_paymenter_sandbox_001',
+                        'status' => 'paid',
+                        'is_test' => true,
+                        'order' => ['external_id' => 'paymenter_750_0', 'amount' => '120', 'currency' => 'USD'],
+                    ]);
+                }
+                if ($method === 'GET' && $path === '/v1/refunds') {
+                    return jsonResponse(200, [
+                        'items' => [[
+                            'withdrawal_id' => 'wd_sbx_ext_750',
+                            'invoice_id' => 'inv_sbx_750',
+                            'project_id' => 'prj_paymenter_sandbox_001',
+                            'mode' => 'full',
+                            'external_order_id' => 'dash_sbx_750',
+                            'is_test' => true,
+                        ]],
+                        'next_cursor' => null,
+                    ]);
+                }
+                return jsonResponse(404, ['error' => 'not_found']);
+            }
+        };
+
+        $extLiveGw = makeGateway(['mode' => 'live'], $extDb, $extTransport, $clock);
+        $extLiveGw->getSnapshotStore()->save([
+            'external_order_id' => 'paymenter_750_0',
+            'paymos_invoice_id' => 'inv_sbx_750',
+            'platform_ref' => '750',
+            'amount' => '120',
+            'currency' => 'USD',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_paymenter_sandbox_001',
+            'payment_url' => 'https://checkout.paymos.io/inv_sbx_750',
+            'transaction_id' => '0xsbx_tx_750',
+            'status' => 'paid',
+            'renewal_attempt' => 0,
+            'created_at' => $now - 600,
+        ]);
+        $extLiveGw->getSnapshotStore()->save([
+            'external_order_id' => 'paymenter_750_1',
+            'paymos_invoice_id' => 'inv_live_750',
+            'platform_ref' => '750',
+            'amount' => '120',
+            'currency' => 'USD',
+            'environment' => 'live',
+            'project_id' => 'prj_paymenter_live_001',
+            'payment_url' => 'https://checkout.paymos.io/inv_live_750',
+            'transaction_id' => '0xlive_tx_750',
+            'status' => 'paid',
+            'renewal_attempt' => 1,
+            'created_at' => $now - 300,
+        ]);
+
+        // Condition 1 (webhook withdrawal.completed while active mode is LIVE): live invoice #750 MUST NOT be refunded/cancelled!
+        $wdrSbxPayload = json_encode([
+            'event_id' => 'evt_wdr_sbx_750',
+            'event_type' => 'withdrawal.completed',
+            'version' => 1,
+            'occurred_at' => $now,
+            'data' => [
+                'type' => 'refund',
+                'withdrawal_id' => 'wd_sbx_ext_750',
+                'invoice_id' => 'inv_sbx_750',
+                'project_id' => 'prj_paymenter_sandbox_001',
+                'mode' => 'full',
+                'external_order_id' => 'dash_sbx_750',
+                'is_test' => true,
+            ],
+        ], JSON_UNESCAPED_SLASHES);
+        $wdrResp = $extLiveGw->webhook(new Request($wdrSbxPayload, ['X-Webhook-Signature' => signWebhook('whsec_paymenter_sandbox_001', $now, $wdrSbxPayload)]));
+        assertSame(200, $wdrResp['status'], 'External sandbox refund webhook in LIVE mode must return 200.');
+        assertSame('paid', $inv750->status, 'Sandbox external refund in LIVE mode MUST NOT refund/cancel live invoice #750.');
+        assertSame(0, count(ExtensionHelper::$refundLocallyCalls), 'ExtensionHelper::refundLocally must NEVER be called for sandbox external refund onto live invoice.');
+        // O1 regression: blocked cross-env sandbox external refund observation MUST NOT disable legitimate live full refund in panel()
+        $panelAdmin750 = new UserStub(1, new RoleStub(['admin.invoices.update']));
+        $panel750 = $extLiveGw->refundPanel(new Request('', [], $panelAdmin750), '750');
+        assertSame(200, $panel750['status'], 'Refund panel on live invoice #750 must succeed.');
+        assertTrue(in_array(RefundStates::FULL, $panel750['body']['available_modes'] ?? [], true), 'Blocked cross-env sandbox external refund must not block live full refund in panel().');
+
+        // Condition 3 (discoverExternal even if gateway temporarily switched back to SANDBOX): opposite-env live paid snapshot still blocks projection!
+        $extSbxGw = makeGateway(['mode' => 'sandbox'], $extDb, $extTransport, $clock);
+        $extSbxGw->runScheduledReconciliation(true);
+        assertSame('paid', $inv750->status, 'Presence of live paid snapshot on #750 MUST block sandbox external refund even in sandbox mode.');
+        assertSame(0, count(ExtensionHelper::$refundLocallyCalls), 'discoverExternal must not refundLocally when live paid snapshot exists.');
+
+        // Condition 4: single sandbox snapshot on #751, active mode sandbox, BUT native InvoiceTransaction holds a DIFFERENT transaction_id -> blocked!
+        $inv751 = new Invoice(751, '90.00', 'USD', 'paid', 42);
+        $inv751->remaining = '0';
+        $wrongTx751 = new InvoiceTransaction(7511, 751, '0xother_gateway_tx', '90.00');
+        $inv751->transactions = [$wrongTx751];
+        Invoice::put($inv751);
+
+        $db751 = new InMemoryDbDriver();
+        $refundLocally751 = false;
+        $transport751 = new class implements TransportInterface {
+            public function request($method, $url, array $headers, $body, $timeoutSeconds): HttpResponse
+            {
+                $path = (string) parse_url($url, PHP_URL_PATH);
+                if ($method === 'GET' && $path === '/v1/refunds/wd_sbx_ext_751') {
+                    return jsonResponse(200, [
+                        'withdrawal_id' => 'wd_sbx_ext_751',
+                        'invoice_id' => 'inv_sbx_751',
+                        'project_id' => 'prj_paymenter_sandbox_001',
+                        'mode' => 'full',
+                        'external_order_id' => 'dash_sbx_751',
+                        'status' => 'completed',
+                        'amount' => '90',
+                        'currency' => 'USDT',
+                        'network' => 'TRON',
+                        'first_sender' => 'TSbxSender751',
+                        'is_test' => true,
+                    ]);
+                }
+                if ($method === 'GET' && $path === '/v1/invoices/inv_sbx_751') {
+                    return jsonResponse(200, [
+                        'invoice_id' => 'inv_sbx_751',
+                        'project_id' => 'prj_paymenter_sandbox_001',
+                        'status' => 'paid',
+                        'is_test' => true,
+                        'order' => ['external_id' => 'paymenter_751_0', 'amount' => '90', 'currency' => 'USD'],
+                    ]);
+                }
+                return jsonResponse(404, ['error' => 'not_found']);
+            }
+        };
+        $gw751 = makeGateway(['mode' => 'sandbox'], $db751, $transport751, $clock);
+        $snap751 = [
+            'external_order_id' => 'paymenter_751_0',
+            'paymos_invoice_id' => 'inv_sbx_751',
+            'platform_ref' => '751',
+            'amount' => '90',
+            'currency' => 'USD',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_paymenter_sandbox_001',
+            'payment_url' => 'https://checkout.paymos.io/inv_sbx_751',
+            'transaction_id' => '0xsbx_tx_751',
+            'status' => 'paid',
+            'renewal_attempt' => 0,
+            'created_at' => $now - 200,
+        ];
+        $gw751->getSnapshotStore()->save($snap751);
+
+        $adapter751 = new \Paymenter\Extensions\Gateways\Paymos\Internal\RefundAdapter(
+            Config::fromSettings(['mode' => 'sandbox'], $gw751->getCredentialStore()->loadCredentials()),
+            $gw751->getCredentialStore(),
+            $gw751->getSnapshotStore(),
+            new RefundIntentStore($db751, $gw751->getCredentialStore(), $clock),
+            static fn (string $env, Config $cfg): \Paymos\Client => new \Paymos\Client($cfg->clientConfig($env), $transport751),
+            static function (string $cmd, array $in) use ($snap751, $wrongTx751, &$refundLocally751): array {
+                if ($cmd === 'snapshot') {
+                    return [
+                        'invoice' => ['id' => '751', 'status' => 'paid', 'amount' => '90.00', 'currency' => 'USD'],
+                        'mapping' => $snap751,
+                        'transaction' => $wrongTx751,
+                        'unrecorded_paymos_payment' => false,
+                    ];
+                }
+                if ($cmd === 'refundLocally') {
+                    $refundLocally751 = true;
+                    return ['ok' => true];
+                }
+                return ['ok' => true];
+            },
+            static function (): void {},
+            $clock
+        );
+        $adapter751->observeExternal([
+            'withdrawal_id' => 'wd_sbx_ext_751',
+            'invoice_id' => 'inv_sbx_751',
+            'project_id' => 'prj_paymenter_sandbox_001',
+            'mode' => 'full',
+            'external_order_id' => 'dash_sbx_751',
+            'is_test' => true,
+        ], 'sandbox');
+        assertSame(false, $refundLocally751, 'Mismatched native InvoiceTransaction MUST block refundLocally.');
+        assertSame('paid', $inv751->status, 'Invoice 751 must remain paid when native InvoiceTransaction mismatches.');
+    }
+
     $onlyFilter = null;
     foreach ($argv ?? [] as $arg) {
         if (is_string($arg) && str_starts_with($arg, '--only=')) {
@@ -5066,6 +5457,7 @@ PHP;
         'bug16_refund_callback_refund_mode_strict_bool_and_shared_project' => __NAMESPACE__ . '\\testBug16RefundCallbackRefundModeStrictBoolAndSharedProject',
         'bug17_laravel_connection_transactions_reconnect_and_console_schedule' => __NAMESPACE__ . '\\testBug17LaravelConnectionTransactionsReconnectAndConsoleSchedule',
         'bug18_19_21_22_25_lifecycle_defer_cursor_atomic_and_notifier' => __NAMESPACE__ . '\\testBug18_19_21_22_25LifecycleDeferCursorAtomicAndNotifier',
+        'environment_isolation_and_external_sandbox_refund' => __NAMESPACE__ . '\\testEnvironmentIsolationAndExternalSandboxRefund',
     ];
 
     $passed = 0;

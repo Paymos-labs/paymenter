@@ -6,6 +6,7 @@ namespace Paymenter\Extensions\Gateways\Paymos\Internal;
 
 use Paymos\Client;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoiceReconciler;
 use Paymos\Plugin\StatusMapper;
 
@@ -90,6 +91,14 @@ final class Reconciler
                 if ($environment === '' || $invoiceId === '' || !$this->config->hasEnvironment($environment)) {
                     continue;
                 }
+                if (!EnvironmentGuard::isSettlementAllowed($environment, $this->config->environment())) {
+                    $this->log('warning', 'Paymos reconciler skipped inactive environment row', [
+                        'paymos_invoice_id' => $invoiceId,
+                        'attempt_environment' => $environment,
+                        'active_environment' => $this->config->environment(),
+                    ]);
+                    continue;
+                }
 
                 $reconciler = new InvoiceReconciler($this->client($environment));
                 $results = $reconciler->reconcile([$invoiceId]);
@@ -98,7 +107,7 @@ final class Reconciler
                 }
 
                 $invoice = $results[0]->invoice();
-                if (!self::snapshotMatches($row, $invoice)) {
+                if (!$this->snapshotMatches($row, $invoice)) {
                     $this->log('warning', 'Paymos reconciler snapshot mismatch', [
                         'paymos_invoice_id' => $invoiceId,
                         'external_order_id' => (string) ($row['external_order_id'] ?? ''),
@@ -189,13 +198,12 @@ final class Reconciler
      * @param array<string, mixed> $row
      * @param array<string, mixed> $invoice
      */
-    private static function snapshotMatches(array $row, array $invoice): bool
+    private function snapshotMatches(array $row, array $invoice): bool
     {
-        if (!array_key_exists('is_test', $invoice) || !is_bool($invoice['is_test'])) {
+        if (!EnvironmentGuard::isSettlementAllowed($row['environment'] ?? null, $this->config->environment())) {
             return false;
         }
-        $expectedIsTest = strtolower(trim((string) ($row['environment'] ?? ''))) === 'sandbox';
-        if ($invoice['is_test'] !== $expectedIsTest) {
+        if (!EnvironmentGuard::matchesIsTest($invoice['is_test'] ?? null, $row['environment'] ?? null)) {
             return false;
         }
 
