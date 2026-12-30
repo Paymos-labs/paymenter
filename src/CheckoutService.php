@@ -99,7 +99,7 @@ final class CheckoutService
                 $existing = $this->recoverPendingIntent($existing, $clientId, $products);
             }
 
-            if ($existing !== null && !empty($existing['paid_late_noted'])) {
+            if ($existing !== null && $this->matchesActiveEnvironment($existing) && !empty($existing['paid_late_noted'])) {
                 $this->blockPaidLate($existing, 'Paymos invoice was paid late and requires manual review.');
             }
 
@@ -113,7 +113,7 @@ final class CheckoutService
                 ];
             }
 
-            if ($existing !== null && !self::isCreateFailed($existing)) {
+            if ($existing !== null && !self::isCreateFailed($existing) && $this->matchesActiveEnvironment($existing)) {
                 $this->closeBeforeReplacing($existing);
             }
 
@@ -465,12 +465,24 @@ final class CheckoutService
     }
 
     /**
+     * @param array<string, mixed> $row
+     */
+    private function matchesActiveEnvironment(array $row): bool
+    {
+        return strtolower(trim((string) ($row['environment'] ?? ''))) === $this->config->environment();
+    }
+
+    /**
      * Fail-closed close of a previous Paymos invoice before minting a replacement.
      *
      * @param array<string, mixed> $row
      */
     private function closeBeforeReplacing(array $row): void
     {
+        if (!$this->matchesActiveEnvironment($row)) {
+            return;
+        }
+
         if (!empty($row['paid_late_noted'])) {
             $this->blockPaidLate($row, 'Paymos invoice was paid late and requires manual review.');
         }

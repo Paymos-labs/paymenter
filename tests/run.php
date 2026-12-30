@@ -5411,6 +5411,290 @@ PHP;
         assertSame('paid', $inv751->status, 'Invoice 751 must remain paid when native InvoiceTransaction mismatches.');
     }
 
+    function testB903CrossEnvCheckoutAndD804StaleRefundsEnabled(): void
+    {
+        resetGlobals();
+        $now = 1700960000;
+        $clock = static fn (): int => $now;
+
+        $db = new InMemoryDbDriver();
+        $transport = new MockTransport([
+            jsonResponse(201, [
+                'invoice_id' => 'inv_live_810_1',
+                'project_id' => 'prj_paymenter_live_001',
+                'status' => 'awaiting_client',
+                'is_test' => false,
+                'payment_url' => 'https://checkout.paymos.io/inv_live_810_1',
+            ]),
+            jsonResponse(201, [
+                'invoice_id' => 'inv_live_811_1',
+                'project_id' => 'prj_paymenter_live_001',
+                'status' => 'awaiting_client',
+                'is_test' => false,
+                'payment_url' => 'https://checkout.paymos.io/inv_live_811_1',
+            ]),
+        ]);
+
+        $liveGw = makeGateway(['mode' => 'live'], $db, $transport, $clock, true, true);
+
+        // B9-03 Case 1: Sandbox paid_late_noted snapshot must NOT block LIVE checkout
+        $liveGw->getSnapshotStore()->save([
+            'external_order_id' => 'paymenter_810_0',
+            'paymos_invoice_id' => 'inv_sbx_late_810',
+            'platform_ref' => '810',
+            'amount' => '35',
+            'currency' => 'USD',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_paymenter_sandbox_001',
+            'payment_url' => 'https://checkout.paymos.io/inv_sbx_late_810',
+            'status' => 'expired',
+            'paid_late_noted' => 'evt_sbx_late_810',
+            'renewal_attempt' => 0,
+            'created_at' => $now - 60,
+        ]);
+        // B9-03 Case 2: Open sandbox snapshot must NOT invoke closeBeforeReplacing or block LIVE checkout
+        $liveGw->getSnapshotStore()->save([
+            'external_order_id' => 'paymenter_811_0',
+            'paymos_invoice_id' => 'inv_sbx_open_811',
+            'platform_ref' => '811',
+            'amount' => '45',
+            'currency' => 'USD',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_paymenter_sandbox_001',
+            'payment_url' => 'https://checkout.paymos.io/inv_sbx_open_811',
+            'status' => 'awaiting_payment',
+            'renewal_attempt' => 0,
+            'created_at' => $now - 60,
+        ]);
+
+        $inv810 = new Invoice(810, '35.00', 'USD', 'pending', 42);
+        Invoice::put($inv810);
+        $inv811 = new Invoice(811, '45.00', 'USD', 'pending', 42);
+        Invoice::put($inv811);
+
+        $url810 = $liveGw->pay($inv810, '35.00');
+        assertSame('https://checkout.paymos.io/inv_live_810_1', $url810, 'B9-03: Sandbox paid_late_noted must not block LIVE checkout.');
+
+        $url811 = $liveGw->pay($inv811, '45.00');
+        assertSame('https://checkout.paymos.io/inv_live_811_1', $url811, 'B9-03: Open sandbox invoice must not block LIVE checkout.');
+        assertSame(2, count($transport->requests()), 'B9-03: Only LIVE create POSTs should be sent (zero sandbox cancel calls).');
+
+        // D8-04: paymentSection() and refundSubmit() must succeed when cached refunds_enabled=false but contract v1 is valid
+        $inv812 = new Invoice(812, '60.00', 'USD', 'paid', 42);
+        $inv812->remaining = '0';
+        $inv812->transactions = [new InvoiceTransaction(812, 812, '0xtx_812', '60.00')];
+        Invoice::put($inv812);
+
+        $rfPosts = 0;
+        $rfTransport = new class($rfPosts) implements TransportInterface {
+            public int $posts;
+            public string $extId = '';
+            public function __construct(int &$posts) { $this->posts = &$posts; }
+            public function request($method, $url, array $headers, $body, $timeoutSeconds): HttpResponse
+            {
+                $path = (string) parse_url($url, PHP_URL_PATH);
+                if ($method === 'GET' && $path === '/v1/invoices/inv_live_rf_812') {
+                    return jsonResponse(200, [
+                        'invoice_id' => 'inv_live_rf_812',
+                        'project_id' => 'prj_paymenter_live_001',
+                        'status' => 'paid_over',
+                        'is_test' => false,
+                        'order' => ['external_id' => 'paymenter_812_0', 'amount' => '60', 'currency' => 'USD'],
+                        'refund_summary' => [
+                            'can_refund_full' => true,
+                            'can_refund_overpayment' => true,
+                            'full_refund_amount' => '60',
+                            'overpayment_refund_amount' => '2',
+                        ],
+                    ]);
+                }
+                if ($method === 'POST' && $path === '/v1/refunds') {
+                    $this->posts++;
+                    $decoded = json_decode((string) $body, true);
+                    $this->extId = (string) ($decoded['external_order_id'] ?? '');
+                    return jsonResponse(201, ['withdrawal_id' => 'wd_live_812', 'status' => 'created']);
+                }
+                if ($method === 'GET' && $path === '/v1/refunds/wd_live_812') {
+                    return jsonResponse(200, [
+                        'withdrawal_id' => 'wd_live_812',
+                        'invoice_id' => 'inv_live_rf_812',
+                        'project_id' => 'prj_paymenter_live_001',
+                        'mode' => 'full',
+                        'external_order_id' => $this->extId,
+                        'status' => 'created',
+                        'amount' => '60',
+                        'currency' => 'USDT',
+                        'network' => 'TRON',
+                        'first_sender' => 'TSender812',
+                        'is_test' => false,
+                    ]);
+                }
+                return jsonResponse(404, ['error' => 'not_found']);
+            }
+        };
+        $rfDb = new InMemoryDbDriver();
+        $rfGw = makeGateway(['mode' => 'live'], $rfDb, $rfTransport, $clock, false, false);
+        $staleDisabledCreds = connectedEnvironments(true);
+        $staleDisabledCreds['sandbox']['refunds_enabled'] = false;
+        $staleDisabledCreds['live']['refunds_enabled'] = false;
+        $rfGw->getCredentialStore()->saveCredentials($staleDisabledCreds);
+        $rfGw->getSnapshotStore()->save([
+            'external_order_id' => 'paymenter_812_0',
+            'paymos_invoice_id' => 'inv_live_rf_812',
+            'platform_ref' => '812',
+            'amount' => '60',
+            'currency' => 'USD',
+            'environment' => 'live',
+            'project_id' => 'prj_paymenter_live_001',
+            'payment_url' => 'https://checkout.paymos.io/inv_live_rf_812',
+            'transaction_id' => '0xtx_812',
+            'status' => 'paid_over',
+            'renewal_attempt' => 0,
+            'created_at' => $now - 60,
+        ]);
+
+        $admin = new PaymenterUserStub(1, ['admin.invoices.update']);
+        $panelResp = $rfGw->refundPanel(new Request('', [], $admin), '812');
+        assertSame(200, $panelResp['status'], 'D8-04: refundPanel must return 200.');
+        $section = $panelResp['body'];
+        assertSame(false, $section['reconnect_required'], 'D8-04: cached refunds_enabled=false must NOT set reconnect_required=true.');
+        assertTrue(in_array(RefundStates::FULL, $section['available_modes'], true), 'D8-04: full refund mode must remain available.');
+        assertTrue(in_array(RefundStates::OVERPAYMENT, $section['available_modes'], true), 'D8-04: overpayment refund mode must remain available.');
+
+        $submitResp = $rfGw->refundSubmit(new Request(
+            json_encode(['invoice_id' => '812', 'mode' => 'full', 'request_token' => RefundIntentStore::uuid()]),
+            ['X-CSRF-TOKEN' => 'tok812'],
+            $admin,
+            'tok812'
+        ));
+        assertSame(200, $submitResp['status'], 'D8-04: refundSubmit must succeed despite cached refunds_enabled=false.');
+        assertSame(1, $rfPosts, 'D8-04: POST /v1/refunds must execute.');
+    }
+
+    function testR10A408NonTransient4xxForeignInvoiceAndDashboardRefundMissingFields(): void
+    {
+        resetGlobals();
+        $now = 1700970000;
+        $clock = static fn (): int => $now;
+        $db = new InMemoryDbDriver();
+        $eventStore = new PdoEventStore($db, $clock);
+
+        // 1. Foreign invoice.* missing local snapshot -> HTTP 200 ignored_foreign_invoice, 0 API calls, dedup committed.
+        $zeroTransport = new MockTransport([]);
+        $gwForeign = makeGateway(['mode' => 'live'], $db, $zeroTransport, $clock);
+        $foreignReq = auditSignedRequest('evt_r10_foreign_inv_1', 'invoice.paid', [
+            'invoice_id' => 'inv_foreign_paymenter_1',
+            'project_id' => 'prj_other_store_999',
+            'status' => 'paid',
+            'is_test' => false,
+            'order' => ['external_id' => 'other_store_order_1', 'amount' => '45', 'currency' => 'USD'],
+        ], $now);
+        $foreignResp = $gwForeign->webhook($foreignReq);
+        assertSame(200, $foreignResp['status'], 'R10-A4-08: Foreign invoice.* must return HTTP 200.');
+        assertSame('ignored_foreign_invoice', $foreignResp['body']['reason'] ?? null, 'R10-A4-08: Foreign invoice.* reason must be ignored_foreign_invoice.');
+        assertSame(0, count($zeroTransport->requests()), 'R10-A4-08: Foreign invoice.* must make 0 outbound API calls.');
+        assertSame(true, $eventStore->isCommitted('evt_r10_foreign_inv_1'), 'R10-A4-08: Foreign invoice.* must commit dedup.');
+        $foreignDup = $gwForeign->webhook($foreignReq);
+        assertSame(200, $foreignDup['status'], 'R10-A4-08: Duplicate foreign invoice.* must return HTTP 200.');
+        assertSame(true, $foreignDup['body']['duplicate'] ?? false, 'R10-A4-08: Duplicate foreign invoice.* must report duplicate=true.');
+
+        // 2. Local Dashboard refund webhook MISSING external_order_id and mode -> fetches via GET, projects, HTTP 200 + dedup (NO 409 storm!).
+        $inv920 = new Invoice(920, '55.00', 'USD', 'paid', 42);
+        $inv920->remaining = '0';
+        $tx920 = new InvoiceTransaction(9201, 920, '0xtx_920', '55.00');
+        $inv920->transactions = [$tx920];
+        Invoice::put($inv920);
+        $dashTransport = new MockTransport([
+            jsonResponse(200, [
+                'withdrawal_id' => 'wd_dash_minimal_920',
+                'invoice_id' => 'inv_dash_920',
+                'project_id' => 'prj_paymenter_live_001',
+                'mode' => 'full',
+                'external_order_id' => 'dash_api_ext_920',
+                'status' => 'completed',
+                'amount' => '55',
+                'currency' => 'USDT',
+                'network' => 'TRON',
+                'first_sender' => 'TSender920000000000000000000000000',
+                'is_test' => false,
+            ]),
+            jsonResponse(200, [
+                'invoice_id' => 'inv_dash_920',
+                'project_id' => 'prj_paymenter_live_001',
+                'status' => 'paid',
+                'is_test' => false,
+                'order' => ['external_id' => 'paymenter_920_0', 'amount' => '55', 'currency' => 'USD'],
+            ]),
+        ]);
+        $gwDash = makeGateway(['mode' => 'live'], $db, $dashTransport, $clock);
+        $snap920 = auditSnapshot('920', 'inv_dash_920', '55', $now, 'paid');
+        $snap920['transaction_id'] = '0xtx_920';
+        $gwDash->getSnapshotStore()->save($snap920);
+        $dashReq = auditSignedRequest('evt_r10_dash_minimal_920', 'withdrawal.completed', [
+            'type' => 'refund',
+            'withdrawal_id' => 'wd_dash_minimal_920',
+            'invoice_id' => 'inv_dash_920',
+            'project_id' => 'prj_paymenter_live_001',
+            'is_test' => false,
+        ], $now);
+        $dashResp = $gwDash->webhook($dashReq);
+        assertSame(200, $dashResp['status'], 'R10-A4-08: Local Dashboard refund missing external_order_id/mode must return HTTP 200 (not 409).');
+        assertSame(true, $eventStore->isCommitted('evt_r10_dash_minimal_920'), 'R10-A4-08: Dashboard refund must commit dedup.');
+        assertSame('refunded', $inv920->status, 'R10-A4-08: Dashboard refund verified via GET must project locally.');
+
+        // 3. Non-transient 4xx ApiException (400, 403, 404, 410, 422) -> HTTP 200 manual_review + note + dedup commit.
+        $inv921 = new Invoice(921, '30.00', 'USD', 'pending', 42);
+        Invoice::put($inv921);
+        $gwDash->getSnapshotStore()->save(auditSnapshot('921', 'inv_r10_921', '30', $now, 'awaiting_payment'));
+        foreach ([400, 403, 404, 410, 422] as $code) {
+            $evId = 'evt_r10_4xx_' . $code;
+            $t4xx = new MockTransport([
+                jsonResponse($code, [
+                    'type' => 'https://paymos.io/docs/errors/codes#not_found',
+                    'title' => 'Client Error',
+                    'status' => $code,
+                    'detail' => 'Permanent error ' . $code,
+                    'code' => 'not_found',
+                ]),
+            ]);
+            $gw4xx = makeGateway(['mode' => 'live'], $db, $t4xx, $clock);
+            $req4xx = auditSignedRequest($evId, 'invoice.paid', auditInvoiceApi('921', 'inv_r10_921', '30', 'paid'), $now);
+            $resp4xx = $gw4xx->webhook($req4xx);
+            assertSame(200, $resp4xx['status'], "R10-A4-08: Non-transient HTTP {$code} must return HTTP 200.");
+            assertSame(true, $resp4xx['body']['manual_review'] ?? false, "R10-A4-08: Non-transient HTTP {$code} must flag manual_review.");
+            assertSame(true, $eventStore->isCommitted($evId), "R10-A4-08: Non-transient HTTP {$code} must commit dedup.");
+            assertSame('pending', $inv921->status, "R10-A4-08: Non-transient HTTP {$code} must not pay invoice.");
+            assertTrue(count($gw4xx->getRecordedNotes()) >= 1, "R10-A4-08: Non-transient HTTP {$code} must record manual-review note.");
+        }
+
+        // 4. Permanent reverse-verification mismatch -> HTTP 200 manual_review + note + dedup commit.
+        $tMismatch = new MockTransport([
+            jsonResponse(200, array_merge(auditInvoiceApi('921', 'inv_r10_921', '30', 'paid'), ['project_id' => 'prj_wrong_remote'])),
+        ]);
+        $gwMismatch = makeGateway(['mode' => 'live'], $db, $tMismatch, $clock);
+        $mismatchReq = auditSignedRequest('evt_r10_mismatch_921', 'invoice.paid', auditInvoiceApi('921', 'inv_r10_921', '30', 'paid'), $now);
+        $mismatchResp = $gwMismatch->webhook($mismatchReq);
+        assertSame(200, $mismatchResp['status'], 'R10-A4-08: Permanent reverse-verify mismatch must return HTTP 200.');
+        assertSame('reverse_verification_failed', $mismatchResp['body']['reason'] ?? null, 'R10-A4-08: Permanent mismatch must report reverse_verification_failed.');
+        assertSame(true, $eventStore->isCommitted('evt_r10_mismatch_921'), 'R10-A4-08: Permanent mismatch must commit dedup.');
+        assertSame('pending', $inv921->status, 'R10-A4-08: Permanent mismatch must keep invoice pending.');
+
+        // 5. Transient 408 / 429 / 503 preserve HTTP 503 without committing dedup.
+        foreach ([408, 429, 503] as $transientCode) {
+            $evId = 'evt_r10_transient_' . $transientCode;
+            $tTr = new MockTransport([
+                jsonResponse($transientCode, ['code' => 'unavailable'], ['retry-after' => '0']),
+                jsonResponse($transientCode, ['code' => 'unavailable'], ['retry-after' => '0']),
+                jsonResponse($transientCode, ['code' => 'unavailable'], ['retry-after' => '0']),
+                jsonResponse($transientCode, ['code' => 'unavailable'], ['retry-after' => '0']),
+            ]);
+            $gwTr = makeGateway(['mode' => 'live'], $db, $tTr, $clock);
+            $respTr = $gwTr->webhook(auditSignedRequest($evId, 'invoice.paid', auditInvoiceApi('921', 'inv_r10_921', '30', 'paid'), $now));
+            assertSame(503, $respTr['status'], "R10-A4-08: Transient HTTP {$transientCode} must preserve HTTP 503.");
+            assertSame(false, $eventStore->isCommitted($evId), "R10-A4-08: Transient HTTP {$transientCode} must NOT commit dedup.");
+        }
+    }
+
     $onlyFilter = null;
     foreach ($argv ?? [] as $arg) {
         if (is_string($arg) && str_starts_with($arg, '--only=')) {
@@ -5458,6 +5742,8 @@ PHP;
         'bug17_laravel_connection_transactions_reconnect_and_console_schedule' => __NAMESPACE__ . '\\testBug17LaravelConnectionTransactionsReconnectAndConsoleSchedule',
         'bug18_19_21_22_25_lifecycle_defer_cursor_atomic_and_notifier' => __NAMESPACE__ . '\\testBug18_19_21_22_25LifecycleDeferCursorAtomicAndNotifier',
         'environment_isolation_and_external_sandbox_refund' => __NAMESPACE__ . '\\testEnvironmentIsolationAndExternalSandboxRefund',
+        'b903_cross_env_checkout_and_d804_stale_refunds_enabled' => __NAMESPACE__ . '\\testB903CrossEnvCheckoutAndD804StaleRefundsEnabled',
+        'r10_a4_08_non_transient_4xx_foreign_invoice_and_dashboard_refund' => __NAMESPACE__ . '\\testR10A408NonTransient4xxForeignInvoiceAndDashboardRefundMissingFields',
     ];
 
     $passed = 0;

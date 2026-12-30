@@ -172,16 +172,50 @@ final class CallbackProcessor
                 'duplicate' => false,
             ];
         } catch (ApiException $e) {
-            if ($reservedEventId !== null) {
-                $this->releaseEvent($reservedEventId);
-            }
-            if ($e->statusCode() === 408 || $e->statusCode() === 429 || $e->statusCode() >= 500) {
+            $code = $e->statusCode();
+            if ($code === 408 || $code === 429 || $code >= 500 || $code === 0) {
+                if ($reservedEventId !== null) {
+                    $this->releaseEvent($reservedEventId);
+                }
                 $this->log('error', 'Paymos webhook temporary upstream API failure: ' . $e->getMessage());
                 return [
                     'status' => 503,
                     'body' => ['error' => 'temporary_failure'],
                     'duplicate' => false,
                 ];
+            }
+            if ($code >= 400 && $code < 500) {
+                if ($reservedEventId !== null) {
+                    try {
+                        $this->commitEvent($reservedEventId);
+                    } catch (\Throwable $commitError) {
+                        $this->releaseEvent($reservedEventId);
+                        $this->log('error', 'Paymos webhook failed committing dedup after permanent API 4xx: ' . $commitError->getMessage());
+                        return [
+                            'status' => 503,
+                            'body' => ['error' => 'temporary_failure'],
+                            'duplicate' => false,
+                        ];
+                    }
+                }
+                $this->log('warning', 'Paymos webhook permanent upstream API 4xx (manual review, no retry): ' . $e->getMessage(), [
+                    'status_code' => $code,
+                    'error_code' => $e->errorCode(),
+                    'event_id' => $reservedEventId,
+                ]);
+                return [
+                    'status' => 200,
+                    'body' => [
+                        'ok' => true,
+                        'manual_review' => true,
+                        'reason' => 'upstream_api_' . $code,
+                        'applied' => false,
+                    ],
+                    'duplicate' => false,
+                ];
+            }
+            if ($reservedEventId !== null) {
+                $this->releaseEvent($reservedEventId);
             }
             $this->log('warning', 'Paymos webhook upstream API rejection: ' . $e->getMessage());
             return [
@@ -311,7 +345,19 @@ final class CallbackProcessor
                     'message' => $note,
                 ];
             }
-            throw new \RuntimeException('Paymos Paymenter invoice snapshot was not found.');
+            $this->log('info', 'Paymos ignored foreign invoice webhook without a local Paymenter snapshot.', [
+                'invoice_id' => $event->invoiceId(),
+                'project_id' => $event->projectId(),
+                'external_order_id' => $externalOrderId,
+                'environment' => $environment,
+                'event_type' => $event->type(),
+            ]);
+            return [
+                'ok' => true,
+                'ignored' => true,
+                'reason' => 'ignored_foreign_invoice',
+                'applied' => false,
+            ];
         }
 
         $this->assertSnapshotMatchesEvent($snapshot, $event, $environment);
@@ -366,14 +412,34 @@ final class CallbackProcessor
         // Retain the live verified invoice so confirmed tx_hash is extracted authoritatively.
         $verifiedInvoice = null;
         if ($reverseVerify && $this->requiresReverseVerify($action)) {
-            $verification = (new InvoiceReverseVerifier($this->client($environment)))->verify($event, [
-                'invoice_id' => (string) $snapshot['paymos_invoice_id'],
-                'project_id' => (string) $snapshot['project_id'],
-                'external_order_id' => (string) $snapshot['external_order_id'],
-                'amount' => (string) $snapshot['amount'],
-                'currency' => (string) $snapshot['currency'],
-                'environment' => $environment,
-            ]);
+            try {
+                $verification = (new InvoiceReverseVerifier($this->client($environment)))->verify($event, [
+                    'invoice_id' => (string) $snapshot['paymos_invoice_id'],
+                    'project_id' => (string) $snapshot['project_id'],
+                    'external_order_id' => (string) $snapshot['external_order_id'],
+                    'amount' => (string) $snapshot['amount'],
+                    'currency' => (string) $snapshot['currency'],
+                    'environment' => $environment,
+                ]);
+            } catch (ApiException $e) {
+                $code = $e->statusCode();
+                if ($code >= 400 && $code < 500 && $code !== 408 && $code !== 429) {
+                    $recordNote($platformRef, 'Paymos manual review: reverse verification returned permanent API error HTTP ' . $code . ' (' . ($e->errorCode() !== '' ? $e->errorCode() : 'api_error') . ').', [
+                        'status_code' => $code,
+                        'error_code' => $e->errorCode(),
+                        'invoice_id' => $event->invoiceId(),
+                        'event_id' => $event->id(),
+                        'severity' => 'warning',
+                    ]);
+                    return [
+                        'ok' => true,
+                        'manual_review' => true,
+                        'reason' => 'upstream_api_' . $code,
+                        'applied' => false,
+                    ];
+                }
+                throw $e;
+            }
 
             if (!$verification->isVerified()) {
                 $recordNote($platformRef, 'Paymos manual review: reverse verification failed (' . $verification->reason() . ').', [
@@ -382,7 +448,13 @@ final class CallbackProcessor
                     'event_id' => $event->id(),
                     'severity' => 'warning',
                 ]);
-                throw new \RuntimeException('Paymos reverse verification failed: ' . $verification->reason());
+                return [
+                    'ok' => true,
+                    'manual_review' => true,
+                    'reason' => 'reverse_verification_failed',
+                    'detail' => $verification->reason(),
+                    'applied' => false,
+                ];
             }
 
             $verifiedInvoice = $verification->invoice();

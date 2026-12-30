@@ -262,7 +262,6 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             if (
                 !CredentialSet::hasCapability($refundConfig, 'invoice_refunds_v1')
                 || $refundConfig['refund_contract_version'] !== 1
-                || $refundConfig['refunds_enabled'] !== true
             ) {
                 throw new \RuntimeException('refund_reconnect_required');
             }
@@ -536,23 +535,21 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             }
             $effectiveMode = $modeValue !== '' ? $modeValue : $refundModeValue;
 
-            if (
-                isset($wire['external_order_id'])
-                && is_string($wire['external_order_id'])
-                && trim($wire['external_order_id']) !== ''
-                && $effectiveMode !== ''
-            ) {
-                $this->observeExternal([
-                    'withdrawal_id' => $withdrawalId,
-                    'invoice_id' => (string) $wire['invoice_id'],
-                    'project_id' => (string) $wire['project_id'],
-                    'mode' => $effectiveMode,
-                    'external_order_id' => trim($wire['external_order_id']),
-                    'is_test' => $wire['is_test'],
-                ], $environment);
-                return;
+            $signal = [
+                'withdrawal_id' => $withdrawalId,
+                'invoice_id' => (string) $wire['invoice_id'],
+                'project_id' => (string) $wire['project_id'],
+                'is_test' => $wire['is_test'],
+            ];
+            if ($effectiveMode !== '') {
+                $signal['mode'] = $effectiveMode;
             }
-            throw new \RuntimeException('refund_unbound_review');
+            if (isset($wire['external_order_id']) && is_string($wire['external_order_id']) && trim($wire['external_order_id']) !== '') {
+                $signal['external_order_id'] = trim($wire['external_order_id']);
+            }
+
+            $this->observeExternal($signal, $environment);
+            return;
         }
 
         if (
@@ -680,19 +677,28 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     public function observeExternal(array $signal, string $environment): bool
     {
         if (
-            !isset($signal['withdrawal_id'], $signal['invoice_id'], $signal['external_order_id'], $signal['mode'])
+            !isset($signal['withdrawal_id'], $signal['invoice_id'])
+            || !is_string($signal['withdrawal_id']) || trim($signal['withdrawal_id']) === ''
+            || !is_string($signal['invoice_id']) || trim($signal['invoice_id']) === ''
             || !EnvironmentGuard::matchesIsTest($signal['is_test'] ?? null, $environment)
         ) {
             throw new \RuntimeException('refund_callback_scope_missing');
         }
 
         $client = $this->client($environment);
-        $wire = $client->refunds()->get((string) $signal['withdrawal_id']);
-        $invoice = $client->invoices()->get((string) $signal['invoice_id']);
+        $wire = $client->refunds()->get(trim((string) $signal['withdrawal_id']));
+        $invoice = $client->invoices()->get(trim((string) $signal['invoice_id']));
         $refund = VerifiedRefund::fromApi($wire, $invoice, new \DateTimeImmutable('@' . $this->now()));
 
-        foreach (['withdrawal_id' => 'withdrawalId', 'invoice_id' => 'invoiceId', 'mode' => 'mode', 'external_order_id' => 'externalOrderId'] as $field => $method) {
-            if ((string) $signal[$field] !== $refund->$method()) {
+        if (trim((string) $signal['withdrawal_id']) !== $refund->withdrawalId()
+            || trim((string) $signal['invoice_id']) !== $refund->invoiceId()
+        ) {
+            throw new \RuntimeException('refund_callback_scope_conflict');
+        }
+        foreach (['mode' => 'mode', 'external_order_id' => 'externalOrderId'] as $field => $method) {
+            if (isset($signal[$field]) && is_string($signal[$field]) && trim($signal[$field]) !== ''
+                && trim($signal[$field]) !== $refund->$method()
+            ) {
                 throw new \RuntimeException('refund_callback_scope_conflict');
             }
         }
@@ -949,7 +955,6 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                 if (
                     !CredentialSet::hasCapability($refundConfig, 'invoice_refunds_v1')
                     || $refundConfig['refund_contract_version'] !== 1
-                    || $refundConfig['refunds_enabled'] !== true
                 ) {
                     $reconnectRequired = true;
                 }
