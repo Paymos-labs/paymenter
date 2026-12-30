@@ -17,7 +17,7 @@ Akzeptieren Sie **4 Stablecoins (`USDT`, `USDC`, `USD1`, `DAI`)** sowie das **go
 - Eine **HTTPS**-Panel-URL (`APP_URL`) — Verbindungen über unverschlüsseltes HTTP werden abgelehnt
 - Ein Paymos-Konto mit ausgewähltem Zielprojekt im Paymos-Dashboard
 
-Auf dem Paymenter-Server ist kein Composer-Schritt nötig: Das Release-Paket enthält `paymos/php-sdk` (`^1.12.0`) direkt unter `Paymos/vendor/paymos/php-sdk/` und registriert seinen Autoloader vorrangig. Admin- und Checkout-Texte werden in 6 Sprachen ausgeliefert: Englisch (`en`), Russisch (`ru`), Deutsch (`de`), Spanisch (`es`), Türkisch (`tr`) und Chinesisch (vereinfacht) (`zh-Hans`).
+Auf dem Paymenter-Server ist kein Composer-Schritt nötig: Das Release-Paket enthält `paymos/php-sdk` (`^1.14.2`) direkt unter `Paymos/vendor/paymos/php-sdk/` und registriert seinen Autoloader vorrangig. Admin- und Checkout-Texte werden in 6 Sprachen ausgeliefert: Englisch (`en`), Russisch (`ru`), Deutsch (`de`), Spanisch (`es`), Türkisch (`tr`) und Chinesisch (vereinfacht) (`zh-Hans`).
 
 ## Installation und Verbindung
 

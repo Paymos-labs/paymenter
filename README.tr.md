@@ -17,7 +17,7 @@
 - **HTTPS** üzerinden çalışan bir panel URL’si (`APP_URL`) — düz HTTP üzerinden bağlantı reddedilir
 - Paymos panelinde hedef projenin seçili olduğu bir Paymos hesabı
 
-Paymenter sunucusunda Composer adımı gerekmez: sürüm paketi `paymos/php-sdk` (`^1.12.0`) kütüphanesini `Paymos/vendor/paymos/php-sdk/` altında hazır olarak içerir ve kendi otomatik yükleyicisini öncelikli kaydeder. Yönetim ve ödeme ekranı metinleri 6 dilde sunulur: İngilizce (`en`), Rusça (`ru`), Almanca (`de`), İspanyolca (`es`), Türkçe (`tr`) ve Basitleştirilmiş Çince (`zh-Hans`).
+Paymenter sunucusunda Composer adımı gerekmez: sürüm paketi `paymos/php-sdk` (`^1.14.2`) kütüphanesini `Paymos/vendor/paymos/php-sdk/` altında hazır olarak içerir ve kendi otomatik yükleyicisini öncelikli kaydeder. Yönetim ve ödeme ekranı metinleri 6 dilde sunulur: İngilizce (`en`), Rusça (`ru`), Almanca (`de`), İspanyolca (`es`), Türkçe (`tr`) ve Basitleştirilmiş Çince (`zh-Hans`).
 
 ## Kurulum ve bağlantı
 

@@ -17,7 +17,7 @@ Accept **4 stablecoins (`USDT`, `USDC`, `USD1`, `DAI`)** and **gold-backed `XAUT
 - An **HTTPS** panel URL (`APP_URL`) — connecting over plain HTTP is rejected
 - A Paymos account with the target project selected in the Paymos dashboard
 
-No Composer step is required on the Paymenter host: the release package bundles `paymos/php-sdk` (`^1.12.0`) under `Paymos/vendor/paymos/php-sdk/` and prepends its own autoloader so older SDK copies in Paymenter's root `vendor/` cannot shadow it. Admin and checkout copy ships in 6 locales: English (`en`), Russian (`ru`), German (`de`), Spanish (`es`), Turkish (`tr`), and Simplified Chinese (`zh-Hans`).
+No Composer step is required on the Paymenter host: the release package bundles `paymos/php-sdk` (`^1.14.2`) under `Paymos/vendor/paymos/php-sdk/` and prepends its own autoloader so older SDK copies in Paymenter's root `vendor/` cannot shadow it. Admin and checkout copy ships in 6 locales: English (`en`), Russian (`ru`), German (`de`), Spanish (`es`), Turkish (`tr`), and Simplified Chinese (`zh-Hans`).
 
 ## Install and connect
 

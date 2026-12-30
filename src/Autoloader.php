@@ -19,7 +19,7 @@ final class Autoloader
 
         self::$registered = true;
 
-        // Prepend so the extension's vendored Paymos PHP SDK (^1.12.0) takes precedence over
+        // Prepend so the extension's vendored Paymos PHP SDK (^1.14.2) takes precedence over
         // any older paymos/php-sdk version installed in Paymenter's root vendor/ directory.
         spl_autoload_register(static function (string $class): void {
             if (strncmp($class, self::INTERNAL_PREFIX, strlen(self::INTERNAL_PREFIX)) === 0) {

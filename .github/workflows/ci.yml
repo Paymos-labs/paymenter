@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.4']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: plugin
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: curl, json, mbstring, openssl, pdo, pdo_sqlite
+          coverage: none
+
+      - name: Clone pinned paymos/php-sdk
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v1.14.2 https://github.com/Paymos-labs/php-sdk.git php-sdk
+
+      - name: Lint every PHP file
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS= read -r -d '' file; do
+            php -l "$file" >/dev/null
+            count=$((count + 1))
+          done < <(find plugin -type f -name '*.php' -not -path 'plugin/vendor/*' -not -path 'plugin/dist/*' -print0)
+          test "$count" -gt 0
+          echo "PASS php_lint ($count PHP files)"
+
+      - name: Syntax check Blade @php blocks
+        run: |
+          set -euo pipefail
+          php <<'PHP'
+          <?php
+          declare(strict_types=1);
+
+          $viewsDir = 'plugin/resources/views';
+          $it = new RecursiveIteratorIterator(
+              new RecursiveDirectoryIterator($viewsDir, FilesystemIterator::SKIP_DOTS)
+          );
+          $blocks = 0;
+          foreach ($it as $file) {
+              if (!$file->isFile() || substr($file->getFilename(), -10) !== '.blade.php') {
+                  continue;
+              }
+              $content = file_get_contents($file->getPathname());
+              if ($content === false) {
+                  fwrite(STDERR, 'Could not read Blade view: ' . $file->getPathname() . "\n");
+                  exit(1);
+              }
+              if (preg_match_all('/@php\b(.*?)@endphp/s', $content, $matches)) {
+                  foreach ($matches[1] as $idx => $code) {
+                      $tmp = tempnam(sys_get_temp_dir(), 'paymos_blade_');
+                      if ($tmp === false) {
+                          fwrite(STDERR, "Could not allocate temp file for Blade lint\n");
+                          exit(1);
+                      }
+                      file_put_contents($tmp, "<?php\n" . $code . "\n");
+                      $out = [];
+                      $rc = 0;
+                      exec(escapeshellarg(PHP_BINARY) . ' -l ' . escapeshellarg($tmp) . ' 2>&1', $out, $rc);
+                      unlink($tmp);
+                      if ($rc !== 0) {
+                          fwrite(
+                              STDERR,
+                              'Blade @php syntax error in ' . $file->getPathname() . ' block #' . ($idx + 1) . ":\n"
+                              . implode("\n", $out) . "\n"
+                          );
+                          exit(1);
+                      }
+                      $blocks++;
+                  }
+              }
+          }
+          if ($blocks === 0) {
+              fwrite(STDERR, "No Blade @php blocks found to lint.\n");
+              exit(1);
+          }
+          echo "PASS blade_php_lint ({$blocks} blocks)\n";
+          PHP
+
+      - name: Run Paymenter test suite
+        run: |
+          set -euo pipefail
+          PAYMOS_SDK_SRC="$PWD/php-sdk/src" \
+          PAYMOS_CONFORMANCE_CONTRACT="$PWD/php-sdk/conformance/contract.json" \
+          php plugin/tests/run.php

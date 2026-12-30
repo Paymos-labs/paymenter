@@ -3082,7 +3082,7 @@ namespace PaymenterPaymosTests {
         // Composer, README, CHANGELOG, LICENSE & zero-leak checks
         $composer = json_decode((string) file_get_contents($root . '/composer.json'), true);
         assertSame('>=8.2', $composer['require']['php'] ?? null, 'composer.json must require PHP >=8.2.');
-        assertSame('^1.12.0', $composer['require']['paymos/php-sdk'] ?? null, 'composer.json must require paymos/php-sdk ^1.12.0.');
+        assertSame('^1.14.2', $composer['require']['paymos/php-sdk'] ?? null, 'composer.json must require paymos/php-sdk ^1.14.2.');
         assertSame('https://github.com/Paymos-labs/paymenter', $composer['support']['source'] ?? null, 'composer.json source must point to Paymos-labs/paymenter.');
 
         $readme = (string) file_get_contents($root . '/README.md');
